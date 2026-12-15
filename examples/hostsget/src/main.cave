@@ -1,0 +1,195 @@
+// hostsget — look names up as a C library would: /etc/hosts first, then
+// DNS through the servers and search list of /etc/resolv.conf. Usage:
+//
+//     hostsget NAME...        print "ADDRESS NAME" for each address
+//     hostsget -x ADDRESS...  print "ADDRESS NAME" for each address's name
+//
+// Every DNS lookup is started at once and they run together on one event
+// loop; the results are printed in the order of the arguments. Exit
+// status: 0 when every name was found, 2 otherwise, 1 for bad arguments.
+
+use std::Option
+use std::Result
+use basalt::Runtime
+use jet::Answer
+use jet::Hosts
+use jet::Resolver
+
+struct Query {
+    text: bytes,
+    address: bytes,
+    from_hosts: [bytes],
+    host_name: bytes,
+    ids: [i64],
+}
+
+fn arg(i: i32) -> bytes {
+    var out: bytes = seq_new()
+    let ok = args::get(i, &mut out)
+    return out
+}
+
+// Strip the final dot of a name in presentation form.
+fn plain_name(wire: &bytes, out: &mut bytes) {
+    var t: bytes = seq_new()
+    jet::name_text(wire, &mut t)
+    if len(t) > 1 {
+        std::append_byte_slice(out, t[0:len(t) - 1])
+    } else {
+        std::append_bytes(out, &t)
+    }
+}
+
+fn run(rt: &mut Runtime) -> i32 {
+    var reverse = false
+    var first = 1
+    if args::count() > 1 {
+        let a = arg(1)
+        if std::bytes_eq_str(&a, "-x") {
+            reverse = true
+            first = 2
+        }
+    }
+    if args::count() <= first {
+        let w = fs::write_str(2, "usage: hostsget NAME... | hostsget -x ADDRESS...\n")
+        return 1
+    }
+    let hosts = jet::system_hosts()
+    var res = jet::new_resolver(jet::system_config())
+    var queries: [Query] = seq_new()
+    var answers: std::Map<Answer> = std::map_new()
+    var outstanding = 0
+    for i in first..args::count() {
+        let text = arg(i)
+        var q = Query { text: text, address: seq_new(), from_hosts: seq_new(), host_name: seq_new(), ids: seq_new() }
+        if reverse {
+            match jet::ip_parse(&q.text) {
+                Some(a) => { q.address = a }
+                None => {
+                    let w = fs::write_str(2, "hostsget: bad address\n")
+                    return 1
+                }
+            }
+            if !jet::hosts_reverse(&hosts, &q.address, &mut q.host_name) {
+                let rn = jet::reverse_name(&q.address)
+                var rtext: bytes = seq_new()
+                jet::name_text(&rn, &mut rtext)
+                push(q.ids, jet::lookup(&mut res, rt, &rtext, jet::type_ptr()))
+            }
+        } else {
+            let found = jet::hosts_lookup(&hosts, &q.text, 0, &mut q.from_hosts)
+            if found == 0 {
+                push(q.ids, jet::lookup(&mut res, rt, &q.text, jet::type_a()))
+                push(q.ids, jet::lookup(&mut res, rt, &q.text, jet::type_aaaa()))
+            }
+        }
+        outstanding = outstanding + len(q.ids)
+        push(queries, q)
+    }
+    while outstanding > 0 {
+        match jet::next(&mut res, rt) {
+            Resolved(id) => {
+                match jet::take(&mut res, id) {
+                    Some(a) => {
+                        var key: bytes = seq_new()
+                        std::append_i64_decimal(&mut key, id)
+                        let x = std::map_put(&mut answers, &key, a)
+                    }
+                    None => { }
+                }
+                outstanding = outstanding - 1
+            }
+            Done => { break }
+            _ => { }
+        }
+    }
+
+    var out: bytes = seq_new()
+    var err: bytes = seq_new()
+    var missing = false
+    for q in &queries {
+        var lines = 0
+        if reverse {
+            if len(q.host_name) > 0 {
+                jet::ip_text(&q.address, &mut out)
+                push(out, '\t')
+                std::append_bytes(&mut out, &q.host_name)
+                push(out, '\n')
+                lines = 1
+            }
+        } else {
+            for a in &q.from_hosts {
+                jet::ip_text(a, &mut out)
+                push(out, '\t')
+                std::append_bytes(&mut out, &q.text)
+                push(out, '\n')
+                lines = lines + 1
+            }
+        }
+        var why: bytes = seq_new()
+        for id in &q.ids {
+            var key: bytes = seq_new()
+            std::append_i64_decimal(&mut key, *id)
+            let at = std::map_index(&answers, &key)
+            if at < 0 {
+                continue
+            }
+            let a = &answers.values[at]
+            if !jet::status_found(a.status) {
+                why = seq_new()
+                std::append_str(&mut why, &jet::status_text(a.status))
+                continue
+            }
+            for r in &a.records {
+                if reverse {
+                    var target: bytes = seq_new()
+                    if jet::record_target(r, &mut target) {
+                        jet::ip_text(&q.address, &mut out)
+                        push(out, '\t')
+                        plain_name(&target, &mut out)
+                        push(out, '\n')
+                        lines = lines + 1
+                    }
+                } else {
+                    var addr: bytes = seq_new()
+                    if jet::record_address(r, &mut addr) {
+                        jet::ip_text(&addr, &mut out)
+                        push(out, '\t')
+                        plain_name(&a.canonical, &mut out)
+                        push(out, '\n')
+                        lines = lines + 1
+                    }
+                }
+            }
+        }
+        if lines == 0 {
+            missing = true
+            std::append_str(&mut err, "hostsget: ")
+            std::append_bytes(&mut err, &q.text)
+            std::append_str(&mut err, ": ")
+            if len(why) == 0 {
+                std::append_str(&mut why, "not found")
+            }
+            std::append_bytes(&mut err, &why)
+            push(err, '\n')
+        }
+    }
+    let w = fs::write_all(1, &out)
+    let e = fs::write_all(2, &err)
+    if missing {
+        return 2
+    }
+    return 0
+}
+
+fn main() -> i32 {
+    match basalt::new_runtime() {
+        Ok(r) => {
+            var rt = r
+            let code = run(&mut rt)
+            basalt::shutdown(&mut rt)
+            return code
+        }
+        Err(e) => { return 1 }
+    }
+}

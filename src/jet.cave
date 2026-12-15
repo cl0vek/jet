@@ -1,0 +1,4202 @@
+// Jet — DNS messages and an asynchronous stub resolver for Cave.
+//
+// Four layers, usable apart:
+//
+//   1. A sans-I/O message codec (RFC 1035, 3596, 6891, 2782, 7766, 3597,
+//      8659, 9460): header, questions, resource records, name compression,
+//      typed RDATA for the common types, unknown types kept raw, and a
+//      dig-like presentation format.
+//   2. Parsers for /etc/resolv.conf and /etc/hosts.
+//   3. A resolver state machine (`Transaction`) that does no I/O: it says
+//      what to send where and when to give up, and is fed the replies.
+//      Retries across servers, truncation to TCP, the search list and
+//      ndots, CNAME chasing, reply validation, negative answers and a TTL
+//      cache that takes the time as a parameter.
+//   4. A driver on the Basalt runtime (`Resolver`): many lookups at once on
+//      one event loop, over UDP (through libc's socket calls) and TCP.
+//
+// Names travel in wire form (`bytes` holding length-prefixed labels and a
+// final zero byte), uncompressed. RDATA is kept in its uncompressed wire
+// form too, so a decoded message can be re-encoded or compared byte for
+// byte.
+
+use std::Option
+use std::Result
+use std::Map
+use basalt::Runtime
+use basalt::Event
+
+// ---------------------------------------------------------------------------
+// UDP through libc
+// ---------------------------------------------------------------------------
+//
+// `std`'s `net` module has no UDP. Cave can call libc directly, so a UDP
+// socket is made with `socket(2)` and connected with `connect(2)`; after
+// that, `net::send_status` and `net::recv_status` work on it as on a TCP
+// socket. `connect` itself cannot be declared under its own name, because
+// `net`'s C shim includes <sys/socket.h> and the two prototypes would
+// conflict, so it is reached through glibc's exported alias `__connect`.
+// This ties the UDP path to glibc on a little-endian 64-bit Linux.
+
+extern "C" fn socket(domain: i32, kind: i32, protocol: i32) -> i32
+extern "C" fn jet_connect(fd: i32, address: &bytes) -> i32 = "__connect"
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// Record type A (an IPv4 address), 1.
+pub fn type_a() -> i32 { return 1 }
+/// Record type NS (a name server), 2.
+pub fn type_ns() -> i32 { return 2 }
+/// Record type CNAME (an alias), 5.
+pub fn type_cname() -> i32 { return 5 }
+/// Record type SOA (start of authority), 6.
+pub fn type_soa() -> i32 { return 6 }
+/// Record type PTR (a pointer, for reverse lookups), 12.
+pub fn type_ptr() -> i32 { return 12 }
+/// Record type MX (a mail exchanger), 15.
+pub fn type_mx() -> i32 { return 15 }
+/// Record type TXT (text strings), 16.
+pub fn type_txt() -> i32 { return 16 }
+/// Record type AAAA (an IPv6 address), 28.
+pub fn type_aaaa() -> i32 { return 28 }
+/// Record type SRV (a service location), 33.
+pub fn type_srv() -> i32 { return 33 }
+/// Record type OPT (the EDNS pseudo-record), 41.
+pub fn type_opt() -> i32 { return 41 }
+/// Record type SVCB (service binding), 64.
+pub fn type_svcb() -> i32 { return 64 }
+/// Record type HTTPS (service binding for HTTPS), 65.
+pub fn type_https() -> i32 { return 65 }
+/// Query type ANY, 255.
+pub fn type_any() -> i32 { return 255 }
+/// Record type CAA (certification authority authorization), 257.
+pub fn type_caa() -> i32 { return 257 }
+/// Class IN (the Internet), 1.
+pub fn class_in() -> i32 { return 1 }
+
+/// Response code NOERROR, 0.
+pub fn rcode_noerror() -> i32 { return 0 }
+/// Response code FORMERR, 1.
+pub fn rcode_formerr() -> i32 { return 1 }
+/// Response code SERVFAIL, 2.
+pub fn rcode_servfail() -> i32 { return 2 }
+/// Response code NXDOMAIN, 3.
+pub fn rcode_nxdomain() -> i32 { return 3 }
+/// Response code NOTIMP, 4.
+pub fn rcode_notimp() -> i32 { return 4 }
+/// Response code REFUSED, 5.
+pub fn rcode_refused() -> i32 { return 5 }
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Why a name, a message or a piece of text could not be read or written.
+///   - `Short`: the message ends inside a field;
+///   - `BadPointer`: a compression pointer that does not point strictly
+///     backwards (which also rules out loops);
+///   - `BadLabelType`: a label length byte of the reserved forms 0x40-0xBF;
+///   - `LabelTooLong`: a label over 63 bytes;
+///   - `NameTooLong`: a name over 255 bytes in wire form;
+///   - `EmptyLabel`: an empty label in text, such as `a..b` or an empty name;
+///   - `BadEscape`: a malformed `\` escape in text;
+///   - `BadRdata(type)`: RDATA of that type that does not have its form;
+///   - `TrailingData`: bytes after the last record;
+///   - `BadOpt`: an OPT record out of place, repeated or malformed;
+///   - `TooLarge`: a message, RDATA or count over the 16-bit limits;
+///   - `BadValue`: a header field or TTL out of range when encoding.
+pub enum Error {
+    Short,
+    BadPointer,
+    BadLabelType,
+    LabelTooLong,
+    NameTooLong,
+    EmptyLabel,
+    BadEscape,
+    BadRdata(i32),
+    TrailingData,
+    BadOpt,
+    TooLarge,
+    BadValue,
+}
+
+/// A short description of an `Error`.
+pub fn error_text(e: Error) -> str {
+    match e {
+        Short => { return "message too short" }
+        BadPointer => { return "bad compression pointer" }
+        BadLabelType => { return "bad label type" }
+        LabelTooLong => { return "label longer than 63 bytes" }
+        NameTooLong => { return "name longer than 255 bytes" }
+        EmptyLabel => { return "empty label" }
+        BadEscape => { return "bad escape" }
+        BadRdata(t) => { return "malformed rdata" }
+        TrailingData => { return "trailing data after message" }
+        BadOpt => { return "bad OPT record" }
+        TooLarge => { return "too large" }
+        BadValue => { return "value out of range" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Byte helpers
+// ---------------------------------------------------------------------------
+
+fn put_u8(out: &mut bytes, v: i32) {
+    push(*out, (v & 255) as u8)
+}
+
+fn put_u16(out: &mut bytes, v: i32) {
+    push(*out, ((v >> 8) & 255) as u8)
+    push(*out, (v & 255) as u8)
+}
+
+fn put_u32(out: &mut bytes, v: i64) {
+    push(*out, ((v >> 24) & 255) as u8)
+    push(*out, ((v >> 16) & 255) as u8)
+    push(*out, ((v >> 8) & 255) as u8)
+    push(*out, (v & 255) as u8)
+}
+
+fn get_u16(b: &[u8], at: i32) -> i32 {
+    return ((b[at] as i32) << 8) | (b[at + 1] as i32)
+}
+
+fn get_u32(b: &[u8], at: i32) -> i64 {
+    return ((b[at] as i64) << 24) | ((b[at + 1] as i64) << 16) | ((b[at + 2] as i64) << 8) | (b[at + 3] as i64)
+}
+
+fn set_u16(b: &mut bytes, at: i32, v: i32) {
+    b[at] = ((v >> 8) & 255) as u8
+    b[at + 1] = (v & 255) as u8
+}
+
+fn is_digit(c: u8) -> bool {
+    return c >= '0' && c <= '9'
+}
+
+fn is_alnum(c: u8) -> bool {
+    return is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+fn hex_digit(v: i32) -> u8 {
+    if v < 10 {
+        return ('0' as i32 + v) as u8
+    }
+    return ('a' as i32 + v - 10) as u8
+}
+
+fn hex_value(c: u8) -> i32 {
+    if c >= '0' && c <= '9' {
+        return (c - '0') as i32
+    }
+    if c >= 'a' && c <= 'f' {
+        return (c - 'a') as i32 + 10
+    }
+    if c >= 'A' && c <= 'F' {
+        return (c - 'A') as i32 + 10
+    }
+    return -1
+}
+
+fn append_dec(out: &mut bytes, v: i64) {
+    std::append_i64_decimal(out, v)
+}
+
+fn append_dec3(out: &mut bytes, v: i32) {
+    push(*out, '\\')
+    push(*out, ('0' as i32 + v / 100) as u8)
+    push(*out, ('0' as i32 + (v / 10) % 10) as u8)
+    push(*out, ('0' as i32 + v % 10) as u8)
+}
+
+fn is_space(c: u8) -> bool {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 11 || c == 12
+}
+
+// ---------------------------------------------------------------------------
+// Names
+// ---------------------------------------------------------------------------
+
+/// The root name, `.`, in wire form: one zero byte.
+pub fn name_root() -> bytes {
+    var out: bytes = seq_new()
+    push(out, 0)
+    return out
+}
+
+/// Read a name in presentation form (`www.example.com`, with or without the
+/// final dot; `.` is the root) into wire form. `\X` stands for the byte `X`
+/// and `\DDD` for the byte with that decimal value, so `a\.b.c` has two
+/// labels. The name is always taken as absolute. IDNA is not applied: give
+/// internationalized names in their `xn--` form.
+pub fn name_parse(text: &[u8]) -> Result<bytes, Error> {
+    let n = len(text)
+    if n == 0 {
+        return Result::Err(Error::EmptyLabel)
+    }
+    var out: bytes = seq_new()
+    if n == 1 && text[0] == '.' {
+        push(out, 0)
+        return Result::Ok(out)
+    }
+    var label: bytes = seq_new()
+    var i = 0
+    while i < n {
+        let c = text[i]
+        if c == '.' {
+            if len(label) == 0 {
+                return Result::Err(Error::EmptyLabel)
+            }
+            put_u8(&mut out, len(label))
+            std::append_bytes(&mut out, &label)
+            label = seq_new()
+            i = i + 1
+            if len(out) > 254 {
+                return Result::Err(Error::NameTooLong)
+            }
+            continue
+        }
+        if c == '\\' {
+            if i + 1 >= n {
+                return Result::Err(Error::BadEscape)
+            }
+            let d = text[i + 1]
+            if is_digit(d) {
+                if i + 3 >= n || !is_digit(text[i + 2]) || !is_digit(text[i + 3]) {
+                    return Result::Err(Error::BadEscape)
+                }
+                let v = ((d - '0') as i32) * 100 + ((text[i + 2] - '0') as i32) * 10 + ((text[i + 3] - '0') as i32)
+                if v > 255 {
+                    return Result::Err(Error::BadEscape)
+                }
+                push(label, v as u8)
+                i = i + 4
+            } else {
+                push(label, d)
+                i = i + 2
+            }
+        } else {
+            push(label, c)
+            i = i + 1
+        }
+        if len(label) > 63 {
+            return Result::Err(Error::LabelTooLong)
+        }
+    }
+    if len(label) > 0 {
+        put_u8(&mut out, len(label))
+        std::append_bytes(&mut out, &label)
+    }
+    push(out, 0)
+    if len(out) > 255 {
+        return Result::Err(Error::NameTooLong)
+    }
+    return Result::Ok(out)
+}
+
+/// `name_parse` for a `str`.
+pub fn name_parse_str(text: &str) -> Result<bytes, Error> {
+    let b = std::bytes_from_str(text)
+    return name_parse(&b)
+}
+
+// Whether `name` is a well-formed wire name that fills it exactly.
+fn name_valid(name: &[u8]) -> bool {
+    return name_end(name, 0) == len(name)
+}
+
+// The offset just past the uncompressed wire name starting at `at`, or -1.
+fn name_end(b: &[u8], at: i32) -> i32 {
+    var i = at
+    let n = len(b)
+    while i < n {
+        let l = b[i] as i32
+        if l == 0 {
+            if i + 1 - at > 255 {
+                return -1
+            }
+            return i + 1
+        }
+        if l > 63 {
+            return -1
+        }
+        i = i + 1 + l
+    }
+    return -1
+}
+
+/// Append a wire-form name in presentation form, with the final dot
+/// (`www.example.com.`; the root is `.`). Bytes other than letters,
+/// digits and printable punctuation are written `\DDD`, and the special
+/// characters `"().;\@$` are escaped with a backslash, as dig and dnspython
+/// write them. A malformed name appends what can be read of it and `?`.
+pub fn name_text(name: &[u8], out: &mut bytes) {
+    let n = len(name)
+    var i = 0
+    if n == 0 {
+        push(*out, '?')
+        return
+    }
+    if name[0] == 0 {
+        push(*out, '.')
+        return
+    }
+    while i < n {
+        let l = name[i] as i32
+        if l == 0 {
+            return
+        }
+        if l > 63 || i + 1 + l > n {
+            push(*out, '?')
+            return
+        }
+        for j in i + 1..i + 1 + l {
+            let c = name[j]
+            if c == '"' || c == '(' || c == ')' || c == '.' || c == ';' || c == '\\' || c == '@' || c == '$' {
+                push(*out, '\\')
+                push(*out, c)
+            } else if c > 32 && c < 127 {
+                push(*out, c)
+            } else {
+                append_dec3(out, c as i32)
+            }
+        }
+        push(*out, '.')
+        i = i + 1 + l
+    }
+    push(*out, '?')
+}
+
+/// Whether two wire-form names are equal, ignoring ASCII case.
+pub fn name_eq(a: &[u8], b: &[u8]) -> bool {
+    return std::bytes_eq_ignore_ascii_case(a, b)
+}
+
+/// A copy of a wire-form name with ASCII letters lowercased.
+pub fn name_lower(name: &[u8]) -> bytes {
+    var out = std::clone_bytes(name)
+    // Only label bytes are letters; length bytes are at most 63, below 'A'.
+    std::bytes_lower_ascii(&mut out)
+    return out
+}
+
+/// The number of labels in a wire-form name (0 for the root).
+pub fn name_label_count(name: &[u8]) -> i32 {
+    var i = 0
+    var count = 0
+    let n = len(name)
+    while i < n {
+        let l = name[i] as i32
+        if l == 0 {
+            return count
+        }
+        count = count + 1
+        i = i + 1 + l
+    }
+    return count
+}
+
+/// Whether `name` is `parent` or below it, ignoring ASCII case.
+pub fn name_is_subdomain(name: &[u8], parent: &[u8]) -> bool {
+    let n = len(name)
+    let p = len(parent)
+    if p > n {
+        return false
+    }
+    // Walk the labels of `name` until the rest is as long as `parent`.
+    var i = 0
+    while i < n {
+        if n - i == p {
+            return std::bytes_eq_ignore_ascii_case(name[i:n], parent)
+        }
+        let l = name[i] as i32
+        if l == 0 {
+            return false
+        }
+        i = i + 1 + l
+    }
+    return false
+}
+
+/// The wire-form name made of the labels of `relative` (a wire name whose
+/// root is dropped) followed by `origin`: `www.` + `example.com.`.
+pub fn name_concat(relative: &[u8], origin: &[u8]) -> Result<bytes, Error> {
+    if len(relative) == 0 || len(origin) == 0 {
+        return Result::Err(Error::EmptyLabel)
+    }
+    var out: bytes = seq_new()
+    std::append_byte_slice(&mut out, relative[0:len(relative) - 1])
+    std::append_bytes(&mut out, origin)
+    if len(out) > 255 {
+        return Result::Err(Error::NameTooLong)
+    }
+    return Result::Ok(out)
+}
+
+// Read a possibly compressed name at `start` of the message `msg` into
+// `out` (uncompressed). Returns the offset just after the name where it
+// starts. Pointers must point strictly before the start of the name, and
+// each before the last, so the walk always ends.
+fn read_name(msg: &[u8], start: i32, out: &mut bytes) -> Result<i32, Error> {
+    let n = len(msg)
+    var pos = start
+    // Pointers must go strictly backwards, at most 16 of them, and what a
+    // pointer leads to must lie wholly before the part of the name that
+    // led there (the rules dnspython applies). Together they bound the
+    // work per name.
+    var biggest = start
+    var limit = n
+    var segment = start
+    var hops = 0
+    var end_pos = -1
+    var total = 0
+    while true {
+        if pos >= limit {
+            return short_or_bad(limit, n)
+        }
+        let l = msg[pos] as i32
+        if l == 0 {
+            push(*out, 0)
+            if end_pos < 0 {
+                end_pos = pos + 1
+            }
+            return Result::Ok(end_pos)
+        }
+        if l < 64 {
+            if pos + 1 + l > limit {
+                return short_or_bad(limit, n)
+            }
+            total = total + l + 1
+            if total + 1 > 255 {
+                return Result::Err(Error::NameTooLong)
+            }
+            std::append_byte_slice(out, msg[pos:pos + 1 + l])
+            pos = pos + 1 + l
+        } else if l >= 192 {
+            if pos + 1 >= limit {
+                return short_or_bad(limit, n)
+            }
+            let target = (l & 63) * 256 + (msg[pos + 1] as i32)
+            hops = hops + 1
+            if target >= biggest || hops > 16 {
+                return Result::Err(Error::BadPointer)
+            }
+            biggest = target
+            if end_pos < 0 {
+                end_pos = pos + 2
+            }
+            limit = segment
+            segment = target
+            pos = target
+        } else {
+            return Result::Err(Error::BadLabelType)
+        }
+    }
+    return Result::Err(Error::Short)
+}
+
+fn short_or_bad(limit: i32, n: i32) -> Result<i32, Error> {
+    if limit < n {
+        return Result::Err(Error::BadPointer)
+    }
+    return Result::Err(Error::Short)
+}
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+/// The fixed header of a message. `rcode` is the whole response code: with
+/// EDNS its upper 8 bits travel in the OPT record, which `encode` and
+/// `decode` handle.
+pub struct Header {
+    id: i32,
+    qr: bool,
+    opcode: i32,
+    aa: bool,
+    tc: bool,
+    rd: bool,
+    ra: bool,
+    z: bool,
+    ad: bool,
+    cd: bool,
+    rcode: i32,
+}
+
+/// One question: a name, a type and a class.
+pub struct Question {
+    name: bytes,
+    qtype: i32,
+    qclass: i32,
+}
+
+/// One resource record. `ttl` is the unsigned 32-bit value as sent.
+/// `rdata` is in uncompressed wire form.
+pub struct Record {
+    name: bytes,
+    rtype: i32,
+    rclass: i32,
+    ttl: i64,
+    rdata: bytes,
+}
+
+/// One EDNS option (RFC 6891): a code and its data.
+pub struct EdnsOption {
+    code: i32,
+    data: bytes,
+}
+
+/// The EDNS pseudo-record of a message. When `present` is false the message
+/// has no OPT record and the other fields mean nothing. `flags` holds the
+/// 16 flag bits; the DO bit is 0x8000 (`edns_do`).
+pub struct Edns {
+    present: bool,
+    udp_size: i32,
+    version: i32,
+    flags: i32,
+    options: [EdnsOption],
+}
+
+/// A DNS message. The OPT record is not among `additional`: it is `edns`.
+pub struct Message {
+    header: Header,
+    questions: [Question],
+    answers: [Record],
+    authority: [Record],
+    additional: [Record],
+    edns: Edns,
+}
+
+/// A header with every field zero or false.
+pub fn header_new() -> Header {
+    return Header { id: 0, qr: false, opcode: 0, aa: false, tc: false, rd: false, ra: false, z: false, ad: false, cd: false, rcode: 0 }
+}
+
+/// An absent EDNS record.
+pub fn edns_none() -> Edns {
+    return Edns { present: false, udp_size: 0, version: 0, flags: 0, options: seq_new() }
+}
+
+/// An EDNS record advertising `udp_size` bytes, version 0, no flags.
+pub fn edns_new(udp_size: i32) -> Edns {
+    return Edns { present: true, udp_size: udp_size, version: 0, flags: 0, options: seq_new() }
+}
+
+/// Whether the DO (DNSSEC OK) bit is set.
+pub fn edns_do(e: &Edns) -> bool {
+    return e.present && (e.flags & 32768) != 0
+}
+
+/// An empty message with a zero header.
+pub fn message_new() -> Message {
+    return Message { header: header_new(), questions: seq_new(), answers: seq_new(), authority: seq_new(), additional: seq_new(), edns: edns_none() }
+}
+
+/// A record from its parts. `name` and `rdata` are copied.
+pub fn record_new(name: &[u8], rtype: i32, rclass: i32, ttl: i64, rdata: &[u8]) -> Record {
+    return Record { name: std::clone_bytes(name), rtype: rtype, rclass: rclass, ttl: ttl, rdata: std::clone_bytes(rdata) }
+}
+
+/// A copy of a record.
+pub fn record_clone(r: &Record) -> Record {
+    return Record { name: std::clone_bytes(&r.name), rtype: r.rtype, rclass: r.rclass, ttl: r.ttl, rdata: std::clone_bytes(&r.rdata) }
+}
+
+/// A query message: one question, the given id, RD set when `recurse`, and
+/// an OPT record advertising `udp_size` when it is positive.
+pub fn query_new(name: &[u8], qtype: i32, qclass: i32, id: i32, recurse: bool, udp_size: i32) -> Message {
+    var m = message_new()
+    m.header.id = id & 65535
+    m.header.rd = recurse
+    push(m.questions, Question { name: std::clone_bytes(name), qtype: qtype, qclass: qclass })
+    if udp_size > 0 {
+        m.edns = edns_new(udp_size)
+    }
+    return m
+}
+
+/// The response code of a message (the same as `m.header.rcode`).
+pub fn rcode(m: &Message) -> i32 {
+    return m.header.rcode
+}
+
+// ---------------------------------------------------------------------------
+// Decoding
+// ---------------------------------------------------------------------------
+
+fn class_specific(rtype: i32) -> bool {
+    return rtype == 1 || rtype == 28 || rtype == 33 || rtype == 64 || rtype == 65
+}
+
+// Types whose RDATA is exactly one domain name (RFC 1035 3.3).
+fn single_name_type(rtype: i32) -> bool {
+    return rtype == 2 || rtype == 3 || rtype == 4 || rtype == 5 || rtype == 7 || rtype == 8 || rtype == 9 || rtype == 12
+}
+
+// Types whose names may be compressed on the wire (RFC 3597 section 4).
+fn compressible_type(rtype: i32) -> bool {
+    return single_name_type(rtype) || rtype == 6 || rtype == 14 || rtype == 15
+}
+
+// Read the RDATA of one record from `msg[start:end]` into canonical form
+// in `out`: names decompressed, the rest validated and copied.
+fn read_rdata(msg: &[u8], start: i32, end: i32, rtype: i32, rclass: i32, out: &mut bytes) -> Result<i32, Error> {
+    let size = end - start
+    let typed = rclass == 1 || !class_specific(rtype)
+    if !typed {
+        std::append_byte_slice(out, msg[start:end])
+        return Result::Ok(end)
+    }
+    if rtype == 1 || rtype == 28 {
+        var want = 4
+        if rtype == 28 {
+            want = 16
+        }
+        if size != want {
+            return Result::Err(Error::BadRdata(rtype))
+        }
+        std::append_byte_slice(out, msg[start:end])
+        return Result::Ok(end)
+    }
+    if single_name_type(rtype) {
+        let p = rd_name(msg, start, end, rtype, out)?
+        return rdata_done(p, end, rtype)
+    }
+    if rtype == 15 {
+        if size < 3 {
+            return Result::Err(Error::BadRdata(rtype))
+        }
+        std::append_byte_slice(out, msg[start:start + 2])
+        let p = rd_name(msg, start + 2, end, rtype, out)?
+        return rdata_done(p, end, rtype)
+    }
+    if rtype == 6 {
+        let p = rd_name(msg, start, end, rtype, out)?
+        let q = rd_name(msg, p, end, rtype, out)?
+        if end - q != 20 {
+            return Result::Err(Error::BadRdata(rtype))
+        }
+        std::append_byte_slice(out, msg[q:end])
+        return Result::Ok(end)
+    }
+    if rtype == 14 {
+        let p = rd_name(msg, start, end, rtype, out)?
+        let q = rd_name(msg, p, end, rtype, out)?
+        return rdata_done(q, end, rtype)
+    }
+    if rtype == 33 {
+        if size < 7 {
+            return Result::Err(Error::BadRdata(rtype))
+        }
+        std::append_byte_slice(out, msg[start:start + 6])
+        let p = rd_name(msg, start + 6, end, rtype, out)?
+        return rdata_done(p, end, rtype)
+    }
+    if rtype == 16 {
+        if size == 0 || !strings_valid(msg[start:end]) {
+            return Result::Err(Error::BadRdata(rtype))
+        }
+        std::append_byte_slice(out, msg[start:end])
+        return Result::Ok(end)
+    }
+    if rtype == 257 {
+        if !caa_valid(msg[start:end]) {
+            return Result::Err(Error::BadRdata(rtype))
+        }
+        std::append_byte_slice(out, msg[start:end])
+        return Result::Ok(end)
+    }
+    if rtype == 64 || rtype == 65 {
+        if size < 3 {
+            return Result::Err(Error::BadRdata(rtype))
+        }
+        std::append_byte_slice(out, msg[start:start + 2])
+        let p = rd_name(msg, start + 2, end, rtype, out)?
+        let priority = get_u16(msg, start)
+        if !svc_params_valid(msg[p:end], priority) {
+            return Result::Err(Error::BadRdata(rtype))
+        }
+        std::append_byte_slice(out, msg[p:end])
+        return Result::Ok(end)
+    }
+    std::append_byte_slice(out, msg[start:end])
+    return Result::Ok(end)
+}
+
+fn rdata_done(p: i32, end: i32, rtype: i32) -> Result<i32, Error> {
+    if p != end {
+        return Result::Err(Error::BadRdata(rtype))
+    }
+    return Result::Ok(end)
+}
+
+// A name inside RDATA: it may point anywhere earlier in the message, but
+// its own bytes must lie within the RDATA.
+fn rd_name(msg: &[u8], at: i32, end: i32, rtype: i32, out: &mut bytes) -> Result<i32, Error> {
+    if at >= end {
+        return Result::Err(Error::BadRdata(rtype))
+    }
+    let inner = msg[0:end]
+    match read_name(inner, at, out) {
+        Ok(p) => { return Result::Ok(p) }
+        Err(e) => {
+            match e {
+                Short => { return Result::Err(Error::BadRdata(rtype)) }
+                _ => { return Result::Err(e) }
+            }
+        }
+    }
+}
+
+// One or more <character-string>s filling `b` exactly.
+fn strings_valid(b: &[u8]) -> bool {
+    var i = 0
+    let n = len(b)
+    while i < n {
+        i = i + 1 + (b[i] as i32)
+    }
+    return i == n
+}
+
+fn caa_valid(b: &[u8]) -> bool {
+    let n = len(b)
+    if n < 2 {
+        return false
+    }
+    let tl = b[1] as i32
+    if tl == 0 || 2 + tl > n {
+        return false
+    }
+    for i in 2..2 + tl {
+        if !is_alnum(b[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+// SvcParams (RFC 9460 2.2): keys strictly increasing, values well formed
+// for the keys defined so far. Mirrors dnspython's checks.
+fn svc_params_valid(b: &[u8], priority: i32) -> bool {
+    let n = len(b)
+    if priority == 0 && n != 0 {
+        return false
+    }
+    var i = 0
+    var prior = -1
+    var has_alpn = false
+    var has_nda = false
+    var mandatory_at = -1
+    var mandatory_len = 0
+    var keys: [i32] = seq_new()
+    while i < n {
+        if i + 4 > n {
+            return false
+        }
+        let key = get_u16(b, i)
+        let vlen = get_u16(b, i + 2)
+        if key <= prior {
+            return false
+        }
+        prior = key
+        push(keys, key)
+        let vs = i + 4
+        let ve = vs + vlen
+        if ve > n {
+            return false
+        }
+        let v = b[vs:ve]
+        if key == 0 {
+            if vlen == 0 || vlen % 2 != 0 {
+                return false
+            }
+            var last = -1
+            var j = 0
+            while j < vlen {
+                let k = get_u16(v, j)
+                if k <= last || k == 0 {
+                    return false
+                }
+                last = k
+                j = j + 2
+            }
+            mandatory_at = vs
+            mandatory_len = vlen
+        } else if key == 1 || key == 10 {
+            if key == 1 && vlen == 0 {
+                return false
+            }
+            var j = 0
+            while j < vlen {
+                let l = v[j] as i32
+                if l == 0 {
+                    return false
+                }
+                j = j + 1 + l
+            }
+            if j != vlen {
+                return false
+            }
+            if key == 1 {
+                has_alpn = true
+            }
+        } else if key == 2 || key == 8 {
+            if vlen != 0 {
+                return false
+            }
+            if key == 2 {
+                has_nda = true
+            }
+        } else if key == 3 {
+            if vlen != 2 {
+                return false
+            }
+        } else if key == 4 {
+            if vlen == 0 || vlen % 4 != 0 {
+                return false
+            }
+        } else if key == 6 {
+            if vlen == 0 || vlen % 16 != 0 {
+                return false
+            }
+        } else if key == 5 {
+            if vlen < 6 || get_u16(v, 0) != vlen - 2 {
+                return false
+            }
+        }
+        i = ve
+    }
+    if has_nda && !has_alpn {
+        return false
+    }
+    if mandatory_at >= 0 {
+        var j = 0
+        while j < mandatory_len {
+            let k = get_u16(b, mandatory_at + j)
+            var found = false
+            for x in &keys {
+                if *x == k {
+                    found = true
+                }
+            }
+            if !found {
+                return false
+            }
+            j = j + 2
+        }
+    }
+    return true
+}
+
+/// Read a message from its wire form. Every name is decompressed, RDATA of
+/// the known types is checked and put in canonical form, and the OPT
+/// record is moved to `edns`. Never traps: malformed input is an `Error`.
+pub fn decode(wire: &[u8]) -> Result<Message, Error> {
+    let n = len(wire)
+    if n < 12 {
+        return Result::Err(Error::Short)
+    }
+    var m = message_new()
+    m.header.id = get_u16(wire, 0)
+    let f1 = wire[2] as i32
+    let f2 = wire[3] as i32
+    m.header.qr = (f1 & 128) != 0
+    m.header.opcode = (f1 >> 3) & 15
+    m.header.aa = (f1 & 4) != 0
+    m.header.tc = (f1 & 2) != 0
+    m.header.rd = (f1 & 1) != 0
+    m.header.ra = (f2 & 128) != 0
+    m.header.z = (f2 & 64) != 0
+    m.header.ad = (f2 & 32) != 0
+    m.header.cd = (f2 & 16) != 0
+    m.header.rcode = f2 & 15
+    let qd = get_u16(wire, 4)
+    let an = get_u16(wire, 6)
+    let ns = get_u16(wire, 8)
+    let ar = get_u16(wire, 10)
+    var pos = 12
+    for i in 0..qd {
+        var name: bytes = seq_new()
+        pos = read_name(wire, pos, &mut name)?
+        if pos + 4 > n {
+            return Result::Err(Error::Short)
+        }
+        let qt = get_u16(wire, pos)
+        let qc = get_u16(wire, pos + 2)
+        pos = pos + 4
+        push(m.questions, Question { name: name, qtype: qt, qclass: qc })
+    }
+    var ext_rcode = 0
+    for section in 0..3 {
+        var count = an
+        if section == 1 {
+            count = ns
+        } else if section == 2 {
+            count = ar
+        }
+        for i in 0..count {
+            var name: bytes = seq_new()
+            pos = read_name(wire, pos, &mut name)?
+            if pos + 10 > n {
+                return Result::Err(Error::Short)
+            }
+            let rt = get_u16(wire, pos)
+            let rc = get_u16(wire, pos + 2)
+            let ttl = get_u32(wire, pos + 4)
+            let rdlen = get_u16(wire, pos + 8)
+            pos = pos + 10
+            if pos + rdlen > n {
+                return Result::Err(Error::Short)
+            }
+            if rt == 41 {
+                if section != 2 || m.edns.present || len(name) != 1 {
+                    return Result::Err(Error::BadOpt)
+                }
+                var opts: [EdnsOption] = seq_new()
+                var p = pos
+                let e = pos + rdlen
+                while p < e {
+                    if p + 4 > e {
+                        return Result::Err(Error::BadOpt)
+                    }
+                    let code = get_u16(wire, p)
+                    let ol = get_u16(wire, p + 2)
+                    if p + 4 + ol > e {
+                        return Result::Err(Error::BadOpt)
+                    }
+                    var data: bytes = seq_new()
+                    std::append_byte_slice(&mut data, wire[p + 4:p + 4 + ol])
+                    push(opts, EdnsOption { code: code, data: data })
+                    p = p + 4 + ol
+                }
+                ext_rcode = ((ttl >> 24) & 255) as i32
+                m.edns = Edns { present: true, udp_size: rc, version: ((ttl >> 16) & 255) as i32, flags: (ttl & 65535) as i32, options: opts }
+                pos = e
+                continue
+            }
+            var rdata: bytes = seq_new()
+            pos = read_rdata(wire, pos, pos + rdlen, rt, rc, &mut rdata)?
+            let rec = Record { name: name, rtype: rt, rclass: rc, ttl: ttl, rdata: rdata }
+            if section == 0 {
+                push(m.answers, rec)
+            } else if section == 1 {
+                push(m.authority, rec)
+            } else {
+                push(m.additional, rec)
+            }
+        }
+    }
+    if pos != n {
+        return Result::Err(Error::TrailingData)
+    }
+    m.header.rcode = m.header.rcode | (ext_rcode << 4)
+    return Result::Ok(m)
+}
+
+// ---------------------------------------------------------------------------
+// Encoding
+// ---------------------------------------------------------------------------
+
+// Name compression: lowercased suffixes already written, and where.
+struct Compressor {
+    on: bool,
+    map: std::ByteMap,
+}
+
+// Write `name` (uncompressed wire form) at the end of `out`, using and
+// extending the compression map when `compress` is set.
+fn write_name(out: &mut bytes, name: &[u8], c: &mut Compressor, compress: bool) -> Result<i32, Error> {
+    if !name_valid(name) {
+        return Result::Err(Error::BadValue)
+    }
+    if !c.on || !compress {
+        std::append_bytes(out, name)
+        return Result::Ok(0)
+    }
+    let lower = name_lower(name)
+    let n = len(name)
+    // Find the first (longest) suffix already in the map.
+    var i = 0
+    var hit = -1
+    var hit_at = n - 1
+    while i < n - 1 {
+        match std::byte_map_get(&c.map, lower[i:n]) {
+            Some(off) => {
+                hit = off as i32
+                hit_at = i
+                break
+            }
+            None => { }
+        }
+        i = i + 1 + (name[i] as i32)
+    }
+    // Write the labels before it, remembering each new suffix.
+    var j = 0
+    while j < hit_at {
+        let here = len(*out)
+        if here <= 16383 {
+            let x = std::byte_map_put(&mut c.map, lower[j:n], here as i64)
+        }
+        let l = name[j] as i32
+        std::append_byte_slice(out, name[j:j + 1 + l])
+        j = j + 1 + l
+    }
+    if hit >= 0 {
+        put_u16(out, 49152 | hit)
+    } else {
+        push(*out, 0)
+    }
+    return Result::Ok(0)
+}
+
+fn write_rdata(out: &mut bytes, r: &Record, c: &mut Compressor) -> Result<i32, Error> {
+    let d = &r.rdata
+    let n = len(d)
+    if !compressible_type(r.rtype) {
+        std::append_bytes(out, d)
+        return Result::Ok(0)
+    }
+    if single_name_type(r.rtype) {
+        if name_end(d, 0) != n {
+            return Result::Err(Error::BadRdata(r.rtype))
+        }
+        return write_name(out, d, c, true)
+    }
+    if r.rtype == 15 {
+        if n < 3 || name_end(d, 2) != n {
+            return Result::Err(Error::BadRdata(r.rtype))
+        }
+        std::append_byte_slice(out, d[0:2])
+        return write_name(out, d[2:n], c, true)
+    }
+    // SOA and MINFO: two names, then (SOA) 20 bytes.
+    let p = name_end(d, 0)
+    if p < 0 {
+        return Result::Err(Error::BadRdata(r.rtype))
+    }
+    let q = name_end(d, p)
+    if q < 0 {
+        return Result::Err(Error::BadRdata(r.rtype))
+    }
+    if (r.rtype == 6 && n - q != 20) || (r.rtype == 14 && q != n) {
+        return Result::Err(Error::BadRdata(r.rtype))
+    }
+    let a = write_name(out, d[0:p], c, true)?
+    let b = write_name(out, d[p:q], c, true)?
+    std::append_byte_slice(out, d[q:n])
+    return Result::Ok(0)
+}
+
+fn write_record(out: &mut bytes, r: &Record, c: &mut Compressor) -> Result<i32, Error> {
+    if r.rtype < 0 || r.rtype > 65535 || r.rclass < 0 || r.rclass > 65535 || r.ttl < 0 || r.ttl > 4294967295 {
+        return Result::Err(Error::BadValue)
+    }
+    let a = write_name(out, &r.name, c, true)?
+    put_u16(out, r.rtype)
+    put_u16(out, r.rclass)
+    put_u32(out, r.ttl)
+    let at = len(*out)
+    put_u16(out, 0)
+    let b = write_rdata(out, r, c)?
+    let size = len(*out) - at - 2
+    if size > 65535 {
+        return Result::Err(Error::TooLarge)
+    }
+    set_u16(out, at, size)
+    return Result::Ok(0)
+}
+
+/// Write a message in wire form, compressing names as dnspython and most
+/// servers do: owner and question names, and names inside the RDATA of the
+/// RFC 1035 types (NS, CNAME, SOA, PTR, MX and the obsolete mailbox
+/// types). Names in SRV, SVCB and other RDATA are never compressed (RFC
+/// 3597). The OPT record, if any, is written last.
+pub fn encode(m: &Message) -> Result<bytes, Error> {
+    return encode_with(m, true)
+}
+
+/// `encode`, with name compression switched on or off.
+pub fn encode_with(m: &Message, compress: bool) -> Result<bytes, Error> {
+    let h = &m.header
+    if h.id < 0 || h.id > 65535 || h.opcode < 0 || h.opcode > 15 || h.rcode < 0 || h.rcode > 4095 {
+        return Result::Err(Error::BadValue)
+    }
+    if h.rcode > 15 && !m.edns.present {
+        return Result::Err(Error::BadValue)
+    }
+    var extra = 0
+    if m.edns.present {
+        extra = 1
+    }
+    if len(m.questions) > 65535 || len(m.answers) > 65535 || len(m.authority) > 65535 || len(m.additional) + extra > 65535 {
+        return Result::Err(Error::TooLarge)
+    }
+    var out: bytes = seq_new()
+    put_u16(&mut out, h.id)
+    var f1 = h.opcode << 3
+    if h.qr { f1 = f1 | 128 }
+    if h.aa { f1 = f1 | 4 }
+    if h.tc { f1 = f1 | 2 }
+    if h.rd { f1 = f1 | 1 }
+    var f2 = h.rcode & 15
+    if h.ra { f2 = f2 | 128 }
+    if h.z { f2 = f2 | 64 }
+    if h.ad { f2 = f2 | 32 }
+    if h.cd { f2 = f2 | 16 }
+    put_u8(&mut out, f1)
+    put_u8(&mut out, f2)
+    put_u16(&mut out, len(m.questions))
+    put_u16(&mut out, len(m.answers))
+    put_u16(&mut out, len(m.authority))
+    put_u16(&mut out, len(m.additional) + extra)
+    var c = Compressor { on: compress, map: std::byte_map_new() }
+    for q in &m.questions {
+        if q.qtype < 0 || q.qtype > 65535 || q.qclass < 0 || q.qclass > 65535 {
+            return Result::Err(Error::BadValue)
+        }
+        let a = write_name(&mut out, &q.name, &mut c, true)?
+        put_u16(&mut out, q.qtype)
+        put_u16(&mut out, q.qclass)
+    }
+    for r in &m.answers {
+        let a = write_record(&mut out, r, &mut c)?
+    }
+    for r in &m.authority {
+        let a = write_record(&mut out, r, &mut c)?
+    }
+    for r in &m.additional {
+        let a = write_record(&mut out, r, &mut c)?
+    }
+    if m.edns.present {
+        let e = &m.edns
+        if e.udp_size < 0 || e.udp_size > 65535 || e.version < 0 || e.version > 255 || e.flags < 0 || e.flags > 65535 {
+            return Result::Err(Error::BadValue)
+        }
+        push(out, 0)
+        put_u16(&mut out, 41)
+        put_u16(&mut out, e.udp_size)
+        put_u8(&mut out, h.rcode >> 4)
+        put_u8(&mut out, e.version)
+        put_u16(&mut out, e.flags)
+        var size = 0
+        for o in &e.options {
+            size = size + 4 + len(o.data)
+        }
+        if size > 65535 {
+            return Result::Err(Error::TooLarge)
+        }
+        put_u16(&mut out, size)
+        for o in &e.options {
+            if o.code < 0 || o.code > 65535 {
+                return Result::Err(Error::BadValue)
+            }
+            put_u16(&mut out, o.code)
+            put_u16(&mut out, len(o.data))
+            std::append_bytes(&mut out, &o.data)
+        }
+    }
+    if len(out) > 65535 {
+        return Result::Err(Error::TooLarge)
+    }
+    return Result::Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Typed RDATA
+// ---------------------------------------------------------------------------
+
+/// The fields of an SOA record. The five numbers are unsigned 32-bit values.
+pub struct Soa {
+    mname: bytes,
+    rname: bytes,
+    serial: i64,
+    refresh: i64,
+    retry: i64,
+    expire: i64,
+    minimum: i64,
+}
+
+/// One SVCB or HTTPS parameter: its key number and its value in wire form.
+pub struct SvcParam {
+    key: i32,
+    value: bytes,
+}
+
+/// The RDATA of a record, by type (see `rdata`).
+///   - `A(addr)`, `Aaaa(addr)`: 4 or 16 address bytes;
+///   - `Name(name)`: NS, CNAME, PTR and the obsolete MD, MF, MB, MG, MR;
+///   - `Mx(preference, exchange)`;
+///   - `Txt(strings)`: one or more strings of up to 255 bytes;
+///   - `Soa(fields)`;
+///   - `Srv(priority, weight, port, target)`;
+///   - `Caa(flags, tag, value)`;
+///   - `Svcb(priority, target, params)`: SVCB and HTTPS;
+///   - `Minfo(rmailbx, emailbx)`;
+///   - `Unknown(rdata)`: any other type, the bytes as they are;
+///   - `Invalid`: RDATA that does not have its type's form (only possible
+///     for a record built by hand: `decode` refuses such records).
+pub enum Rdata {
+    A(bytes),
+    Aaaa(bytes),
+    Name(bytes),
+    Mx(i32, bytes),
+    Txt([bytes]),
+    Soa(Soa),
+    Srv(i32, i32, i32, bytes),
+    Caa(i32, bytes, bytes),
+    Svcb(i32, bytes, [SvcParam]),
+    Minfo(bytes, bytes),
+    Unknown(bytes),
+    Invalid,
+}
+
+fn slice_copy(b: &[u8], s: i32, e: i32) -> bytes {
+    var out: bytes = seq_new()
+    std::append_byte_slice(&mut out, b[s:e])
+    return out
+}
+
+/// The RDATA of a record as typed fields. Types that are defined only for
+/// class IN (A, AAAA, SRV, SVCB, HTTPS) are `Unknown` in other classes.
+pub fn rdata(r: &Record) -> Rdata {
+    let t = r.rtype
+    let d = &r.rdata
+    let n = len(d)
+    if r.rclass != 1 && class_specific(t) {
+        return Rdata::Unknown(std::clone_bytes(d))
+    }
+    if t == 1 || t == 28 {
+        if (t == 1 && n != 4) || (t == 28 && n != 16) {
+            return Rdata::Invalid
+        }
+        if t == 1 {
+            return Rdata::A(std::clone_bytes(d))
+        }
+        return Rdata::Aaaa(std::clone_bytes(d))
+    }
+    if single_name_type(t) {
+        if name_end(d, 0) != n {
+            return Rdata::Invalid
+        }
+        return Rdata::Name(std::clone_bytes(d))
+    }
+    if t == 15 {
+        if n < 3 || name_end(d, 2) != n {
+            return Rdata::Invalid
+        }
+        return Rdata::Mx(get_u16(d, 0), slice_copy(d, 2, n))
+    }
+    if t == 16 {
+        if n == 0 || !strings_valid(d) {
+            return Rdata::Invalid
+        }
+        var strings: [bytes] = seq_new()
+        var i = 0
+        while i < n {
+            let l = d[i] as i32
+            push(strings, slice_copy(d, i + 1, i + 1 + l))
+            i = i + 1 + l
+        }
+        return Rdata::Txt(strings)
+    }
+    if t == 6 || t == 14 {
+        let p = name_end(d, 0)
+        if p < 0 {
+            return Rdata::Invalid
+        }
+        let q = name_end(d, p)
+        if q < 0 {
+            return Rdata::Invalid
+        }
+        if t == 14 {
+            if q != n {
+                return Rdata::Invalid
+            }
+            return Rdata::Minfo(slice_copy(d, 0, p), slice_copy(d, p, q))
+        }
+        if n - q != 20 {
+            return Rdata::Invalid
+        }
+        return Rdata::Soa(Soa { mname: slice_copy(d, 0, p), rname: slice_copy(d, p, q), serial: get_u32(d, q), refresh: get_u32(d, q + 4), retry: get_u32(d, q + 8), expire: get_u32(d, q + 12), minimum: get_u32(d, q + 16) })
+    }
+    if t == 33 {
+        if n < 7 || name_end(d, 6) != n {
+            return Rdata::Invalid
+        }
+        return Rdata::Srv(get_u16(d, 0), get_u16(d, 2), get_u16(d, 4), slice_copy(d, 6, n))
+    }
+    if t == 257 {
+        if !caa_valid(d) {
+            return Rdata::Invalid
+        }
+        let tl = d[1] as i32
+        return Rdata::Caa(d[0] as i32, slice_copy(d, 2, 2 + tl), slice_copy(d, 2 + tl, n))
+    }
+    if t == 64 || t == 65 {
+        if n < 3 {
+            return Rdata::Invalid
+        }
+        let p = name_end(d, 2)
+        if p < 0 {
+            return Rdata::Invalid
+        }
+        let pr = get_u16(d, 0)
+        if !svc_params_valid(d[p:n], pr) {
+            return Rdata::Invalid
+        }
+        var params: [SvcParam] = seq_new()
+        var i = p
+        while i < n {
+            let k = get_u16(d, i)
+            let l = get_u16(d, i + 2)
+            push(params, SvcParam { key: k, value: slice_copy(d, i + 4, i + 4 + l) })
+            i = i + 4 + l
+        }
+        return Rdata::Svcb(pr, slice_copy(d, 2, p), params)
+    }
+    return Rdata::Unknown(std::clone_bytes(d))
+}
+
+/// The address of an A or AAAA record (4 or 16 bytes) appended to `out`.
+/// Returns false, appending nothing, for other records.
+pub fn record_address(r: &Record, out: &mut bytes) -> bool {
+    if r.rclass != 1 {
+        return false
+    }
+    if (r.rtype == 1 && len(r.rdata) == 4) || (r.rtype == 28 && len(r.rdata) == 16) {
+        std::append_bytes(out, &r.rdata)
+        return true
+    }
+    return false
+}
+
+/// The name a record points to, appended to `out` in wire form: the
+/// target of CNAME, NS, PTR, MX, SRV, SVCB and HTTPS. Returns false,
+/// appending nothing, for other records.
+pub fn record_target(r: &Record, out: &mut bytes) -> bool {
+    let t = r.rtype
+    let d = &r.rdata
+    let n = len(d)
+    var at = -1
+    if single_name_type(t) {
+        at = 0
+    } else if t == 15 || ((t == 64 || t == 65) && r.rclass == 1) {
+        at = 2
+    } else if t == 33 && r.rclass == 1 {
+        at = 6
+    }
+    if at < 0 || at >= n {
+        return false
+    }
+    let e = name_end(d, at)
+    if e < 0 {
+        return false
+    }
+    std::append_byte_slice(out, d[at:e])
+    return true
+}
+
+/// RDATA holding one name, for NS, CNAME and PTR records.
+pub fn rdata_for_name(name: &[u8]) -> bytes {
+    return std::clone_bytes(name)
+}
+
+/// RDATA of an MX record.
+pub fn rdata_mx(preference: i32, exchange: &[u8]) -> bytes {
+    var out: bytes = seq_new()
+    put_u16(&mut out, preference)
+    std::append_bytes(&mut out, exchange)
+    return out
+}
+
+/// RDATA of a TXT record. `Err(TooLarge)` when a string is over 255 bytes,
+/// `Err(BadRdata(16))` when there is none.
+pub fn rdata_txt(strings: &[bytes]) -> Result<bytes, Error> {
+    if len(strings) == 0 {
+        return Result::Err(Error::BadRdata(16))
+    }
+    var out: bytes = seq_new()
+    for s in &strings {
+        if len(s) > 255 {
+            return Result::Err(Error::TooLarge)
+        }
+        put_u8(&mut out, len(s))
+        std::append_bytes(&mut out, s)
+    }
+    return Result::Ok(out)
+}
+
+/// RDATA of an SOA record.
+pub fn rdata_soa(s: &Soa) -> bytes {
+    var out: bytes = seq_new()
+    std::append_bytes(&mut out, &s.mname)
+    std::append_bytes(&mut out, &s.rname)
+    put_u32(&mut out, s.serial)
+    put_u32(&mut out, s.refresh)
+    put_u32(&mut out, s.retry)
+    put_u32(&mut out, s.expire)
+    put_u32(&mut out, s.minimum)
+    return out
+}
+
+/// RDATA of an SRV record.
+pub fn rdata_srv(priority: i32, weight: i32, port: i32, target: &[u8]) -> bytes {
+    var out: bytes = seq_new()
+    put_u16(&mut out, priority)
+    put_u16(&mut out, weight)
+    put_u16(&mut out, port)
+    std::append_bytes(&mut out, target)
+    return out
+}
+
+/// RDATA of a CAA record. `Err(BadRdata(257))` unless the tag is 1 to 255
+/// letters and digits.
+pub fn rdata_caa(flags: i32, tag: &[u8], value: &[u8]) -> Result<bytes, Error> {
+    if len(tag) == 0 || len(tag) > 255 {
+        return Result::Err(Error::BadRdata(257))
+    }
+    for c in tag {
+        if !is_alnum(c) {
+            return Result::Err(Error::BadRdata(257))
+        }
+    }
+    var out: bytes = seq_new()
+    put_u8(&mut out, flags)
+    put_u8(&mut out, len(tag))
+    std::append_bytes(&mut out, tag)
+    std::append_bytes(&mut out, value)
+    return Result::Ok(out)
+}
+
+/// RDATA of an SVCB or HTTPS record. The parameters are written in order of
+/// key, as RFC 9460 requires, whatever their order in `params`.
+pub fn rdata_svcb(priority: i32, target: &[u8], params: &[SvcParam]) -> bytes {
+    var out: bytes = seq_new()
+    put_u16(&mut out, priority)
+    std::append_bytes(&mut out, target)
+    var keys: [i64] = seq_new()
+    for p in &params {
+        push(keys, p.key as i64)
+    }
+    var order = std::index_order(len(params))
+    std::sort_order_by_i64(&mut order, &keys, false)
+    for k in order {
+        let p = &params[k]
+        put_u16(&mut out, p.key)
+        put_u16(&mut out, len(p.value))
+        std::append_bytes(&mut out, &p.value)
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Addresses
+// ---------------------------------------------------------------------------
+
+fn parse_ipv4_into(t: &[u8], out: &mut bytes) -> bool {
+    let n = len(t)
+    var i = 0
+    var parts = 0
+    while parts < 4 {
+        if i >= n || !is_digit(t[i]) {
+            return false
+        }
+        var v = 0
+        let s = i
+        while i < n && is_digit(t[i]) {
+            v = v * 10 + ((t[i] - '0') as i32)
+            i = i + 1
+            if i - s > 3 {
+                return false
+            }
+        }
+        if v > 255 || (i - s > 1 && t[s] == '0') {
+            return false
+        }
+        push(*out, v as u8)
+        parts = parts + 1
+        if parts < 4 {
+            if i >= n || t[i] != '.' {
+                return false
+            }
+            i = i + 1
+        }
+    }
+    return i == n
+}
+
+fn parse_ipv6_into(t: &[u8], out: &mut bytes) -> bool {
+    let n = len(t)
+    if n < 2 {
+        return false
+    }
+    var groups: [i32] = seq_new()
+    var gap = -1
+    var i = 0
+    var v4: bytes = seq_new()
+    if t[0] == ':' {
+        if t[1] != ':' {
+            return false
+        }
+        gap = 0
+        i = 2
+    }
+    while i < n {
+        // A group, or a final dotted IPv4 address.
+        let s = i
+        while i < n && hex_value(t[i]) >= 0 {
+            i = i + 1
+        }
+        if i < n && t[i] == '.' {
+            // The rest is an IPv4 address.
+            if !parse_ipv4_into(t[s:n], &mut v4) {
+                return false
+            }
+            i = n
+            break
+        }
+        if i == s || i - s > 4 {
+            return false
+        }
+        var g = 0
+        for j in s..i {
+            g = g * 16 + hex_value(t[j])
+        }
+        push(groups, g)
+        if i == n {
+            break
+        }
+        if t[i] != ':' {
+            return false
+        }
+        i = i + 1
+        if i < n && t[i] == ':' {
+            if gap >= 0 {
+                return false
+            }
+            gap = len(groups)
+            i = i + 1
+        } else if i == n {
+            return false
+        }
+    }
+    var total = len(groups)
+    if len(v4) == 4 {
+        total = total + 2
+    }
+    if gap >= 0 {
+        if total > 7 {
+            return false
+        }
+    } else if total != 8 {
+        return false
+    }
+    let fill = 8 - total
+    for k in 0..len(groups) {
+        if k == gap {
+            for z in 0..fill {
+                put_u16(out, 0)
+            }
+        }
+        put_u16(out, groups[k])
+    }
+    if gap == len(groups) {
+        for z in 0..fill {
+            put_u16(out, 0)
+        }
+    }
+    std::append_bytes(out, &v4)
+    return true
+}
+
+/// Read an IPv4 address (`192.0.2.1`, four decimal parts without leading
+/// zeros) or an IPv6 address (`2001:db8::1`, `::ffff:192.0.2.1`) into its
+/// 4 or 16 bytes. A zone suffix such as `%eth0` is not accepted here.
+pub fn ip_parse(text: &[u8]) -> Option<bytes> {
+    var out: bytes = seq_new()
+    var colon = false
+    for c in text {
+        if c == ':' {
+            colon = true
+        }
+    }
+    if colon {
+        if parse_ipv6_into(text, &mut out) {
+            return Option::Some(out)
+        }
+        return Option::None
+    }
+    if parse_ipv4_into(text, &mut out) {
+        return Option::Some(out)
+    }
+    return Option::None
+}
+
+/// `ip_parse` for a `str`.
+pub fn ip_parse_str(text: &str) -> Option<bytes> {
+    let b = std::bytes_from_str(text)
+    return ip_parse(&b)
+}
+
+fn ipv4_text(a: &[u8], at: i32, out: &mut bytes) {
+    for i in 0..4 {
+        if i > 0 {
+            push(*out, '.')
+        }
+        append_dec(out, a[at + i] as i64)
+    }
+}
+
+fn hex_group(out: &mut bytes, g: i32) {
+    var started = false
+    var shift = 12
+    while shift >= 0 {
+        let d = (g >> shift) & 15
+        if d != 0 || started || shift == 0 {
+            push(*out, hex_digit(d))
+            started = true
+        }
+        shift = shift - 4
+    }
+}
+
+/// Append an address of 4 bytes as `192.0.2.1` or of 16 bytes in the
+/// RFC 5952 form (`2001:db8::1`, lowercase, the longest run of two or more
+/// zero groups shortened; `::ffff:192.0.2.1` for a mapped IPv4 address).
+/// Other lengths append `?`.
+pub fn ip_text(addr: &[u8], out: &mut bytes) {
+    let n = len(addr)
+    if n == 4 {
+        ipv4_text(addr, 0, out)
+        return
+    }
+    if n != 16 {
+        push(*out, '?')
+        return
+    }
+    var g: [i32] = seq_new()
+    for i in 0..8 {
+        push(g, get_u16(addr, i * 2))
+    }
+    var best = -1
+    var best_len = 0
+    var i = 0
+    while i < 8 {
+        if g[i] == 0 {
+            let s = i
+            while i < 8 && g[i] == 0 {
+                i = i + 1
+            }
+            if i - s > best_len {
+                best = s
+                best_len = i - s
+            }
+        } else {
+            i = i + 1
+        }
+    }
+    if best_len > 1 {
+        if best == 0 && (best_len == 6 || (best_len == 5 && g[5] == 65535)) {
+            if best_len == 6 {
+                std::append_str(out, "::")
+            } else {
+                std::append_str(out, "::ffff:")
+            }
+            ipv4_text(addr, 12, out)
+            return
+        }
+        for k in 0..best {
+            if k > 0 {
+                push(*out, ':')
+            }
+            hex_group(out, g[k])
+        }
+        std::append_str(out, "::")
+        for k in best + best_len..8 {
+            if k > best + best_len {
+                push(*out, ':')
+            }
+            hex_group(out, g[k])
+        }
+        return
+    }
+    for k in 0..8 {
+        if k > 0 {
+            push(*out, ':')
+        }
+        hex_group(out, g[k])
+    }
+}
+
+/// The reverse-lookup name of an address, in wire form: `4.3.2.1.in-addr.arpa.`
+/// for 1.2.3.4, the 32 nibbles under `ip6.arpa.` for an IPv6 address. Empty
+/// for another length.
+pub fn reverse_name(addr: &[u8]) -> bytes {
+    var out: bytes = seq_new()
+    let n = len(addr)
+    if n == 4 {
+        var i = 3
+        while i >= 0 {
+            var label: bytes = seq_new()
+            append_dec(&mut label, addr[i] as i64)
+            put_u8(&mut out, len(label))
+            std::append_bytes(&mut out, &label)
+            i = i - 1
+        }
+        std::append_str(&mut out, "\x07in-addr\x04arpa\x00")
+        return out
+    }
+    if n == 16 {
+        var i = 15
+        while i >= 0 {
+            let b = addr[i] as i32
+            push(out, 1)
+            push(out, hex_digit(b & 15))
+            push(out, 1)
+            push(out, hex_digit(b >> 4))
+            i = i - 1
+        }
+        std::append_str(&mut out, "\x03ip6\x04arpa\x00")
+        return out
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// Presentation format
+// ---------------------------------------------------------------------------
+
+/// Append the mnemonic of a record type (`A`, `MX`, ...) or `TYPEnnn`
+/// (RFC 3597) for one without a mnemonic here.
+pub fn type_text(t: i32, out: &mut bytes) {
+    let s = type_mnemonic(t)
+    if len(s) == 0 {
+        std::append_str(out, "TYPE")
+        append_dec(out, t as i64)
+        return
+    }
+    std::append_str(out, &s)
+}
+
+fn type_mnemonic(t: i32) -> str {
+    if t == 1 { return "A" }
+    if t == 2 { return "NS" }
+    if t == 3 { return "MD" }
+    if t == 4 { return "MF" }
+    if t == 5 { return "CNAME" }
+    if t == 6 { return "SOA" }
+    if t == 7 { return "MB" }
+    if t == 8 { return "MG" }
+    if t == 9 { return "MR" }
+    if t == 10 { return "NULL" }
+    if t == 11 { return "WKS" }
+    if t == 12 { return "PTR" }
+    if t == 13 { return "HINFO" }
+    if t == 14 { return "MINFO" }
+    if t == 15 { return "MX" }
+    if t == 16 { return "TXT" }
+    if t == 17 { return "RP" }
+    if t == 18 { return "AFSDB" }
+    if t == 19 { return "X25" }
+    if t == 20 { return "ISDN" }
+    if t == 21 { return "RT" }
+    if t == 22 { return "NSAP" }
+    if t == 23 { return "NSAP-PTR" }
+    if t == 24 { return "SIG" }
+    if t == 25 { return "KEY" }
+    if t == 26 { return "PX" }
+    if t == 27 { return "GPOS" }
+    if t == 28 { return "AAAA" }
+    if t == 29 { return "LOC" }
+    if t == 30 { return "NXT" }
+    if t == 33 { return "SRV" }
+    if t == 35 { return "NAPTR" }
+    if t == 36 { return "KX" }
+    if t == 37 { return "CERT" }
+    if t == 38 { return "A6" }
+    if t == 39 { return "DNAME" }
+    if t == 41 { return "OPT" }
+    if t == 42 { return "APL" }
+    if t == 43 { return "DS" }
+    if t == 44 { return "SSHFP" }
+    if t == 45 { return "IPSECKEY" }
+    if t == 46 { return "RRSIG" }
+    if t == 47 { return "NSEC" }
+    if t == 48 { return "DNSKEY" }
+    if t == 49 { return "DHCID" }
+    if t == 50 { return "NSEC3" }
+    if t == 51 { return "NSEC3PARAM" }
+    if t == 52 { return "TLSA" }
+    if t == 53 { return "SMIMEA" }
+    if t == 55 { return "HIP" }
+    if t == 56 { return "NINFO" }
+    if t == 59 { return "CDS" }
+    if t == 60 { return "CDNSKEY" }
+    if t == 61 { return "OPENPGPKEY" }
+    if t == 62 { return "CSYNC" }
+    if t == 63 { return "ZONEMD" }
+    if t == 64 { return "SVCB" }
+    if t == 65 { return "HTTPS" }
+    if t == 66 { return "DSYNC" }
+    if t == 67 { return "HHIT" }
+    if t == 68 { return "BRID" }
+    if t == 99 { return "SPF" }
+    if t == 103 { return "UNSPEC" }
+    if t == 104 { return "NID" }
+    if t == 105 { return "L32" }
+    if t == 106 { return "L64" }
+    if t == 107 { return "LP" }
+    if t == 108 { return "EUI48" }
+    if t == 109 { return "EUI64" }
+    if t == 128 { return "NXNAME" }
+    if t == 249 { return "TKEY" }
+    if t == 250 { return "TSIG" }
+    if t == 251 { return "IXFR" }
+    if t == 252 { return "AXFR" }
+    if t == 253 { return "MAILB" }
+    if t == 254 { return "MAILA" }
+    if t == 255 { return "ANY" }
+    if t == 256 { return "URI" }
+    if t == 257 { return "CAA" }
+    if t == 258 { return "AVC" }
+    if t == 260 { return "AMTRELAY" }
+    if t == 261 { return "RESINFO" }
+    if t == 262 { return "WALLET" }
+    if t == 32768 { return "TA" }
+    if t == 32769 { return "DLV" }
+    return ""
+}
+
+// Parse `PREFIXnnn` (a decimal 0..65535) after a prefix of `skip` bytes.
+fn generic_number(text: &[u8], skip: i32) -> i32 {
+    let n = len(text)
+    if n <= skip || n - skip > 5 {
+        return -1
+    }
+    match std::parse_nonnegative_i64(text[skip:n]) {
+        Some(v) => {
+            if v > 65535 {
+                return -1
+            }
+            return v as i32
+        }
+        None => { return -1 }
+    }
+}
+
+fn upper_eq(text: &[u8], s: &str) -> bool {
+    return std::bytes_eq_ignore_ascii_case(text, &std::bytes_from_str(s))
+}
+
+/// The type number for a mnemonic such as `aaaa` or `TYPE65`, ignoring
+/// case; -1 if there is none.
+pub fn type_parse(text: &[u8]) -> i32 {
+    if len(text) > 4 && upper_eq(text[0:4], "TYPE") {
+        let v = generic_number(text, 4)
+        if v >= 0 {
+            return v
+        }
+    }
+    var t = 1
+    while t <= 262 {
+        let s = type_mnemonic(t)
+        if len(s) > 0 && upper_eq(text, &s) {
+            return t
+        }
+        t = t + 1
+    }
+    if upper_eq(text, "TA") {
+        return 32768
+    }
+    if upper_eq(text, "DLV") {
+        return 32769
+    }
+    return -1
+}
+
+/// Append the mnemonic of a class (`IN`, `CH`, `HS`, `NONE`, `ANY`) or
+/// `CLASSnnn`.
+pub fn class_text(c: i32, out: &mut bytes) {
+    if c == 1 {
+        std::append_str(out, "IN")
+    } else if c == 3 {
+        std::append_str(out, "CH")
+    } else if c == 4 {
+        std::append_str(out, "HS")
+    } else if c == 254 {
+        std::append_str(out, "NONE")
+    } else if c == 255 {
+        std::append_str(out, "ANY")
+    } else {
+        std::append_str(out, "CLASS")
+        append_dec(out, c as i64)
+    }
+}
+
+/// The class number for a mnemonic or `CLASSnnn`, ignoring case; -1 if
+/// there is none.
+pub fn class_parse(text: &[u8]) -> i32 {
+    if upper_eq(text, "IN") { return 1 }
+    if upper_eq(text, "CH") { return 3 }
+    if upper_eq(text, "HS") { return 4 }
+    if upper_eq(text, "NONE") { return 254 }
+    if upper_eq(text, "ANY") { return 255 }
+    if len(text) > 5 && upper_eq(text[0:5], "CLASS") {
+        return generic_number(text, 5)
+    }
+    return -1
+}
+
+fn rcode_name_of(rc: i32) -> str {
+    if rc == 0 { return "NOERROR" }
+    if rc == 1 { return "FORMERR" }
+    if rc == 2 { return "SERVFAIL" }
+    if rc == 3 { return "NXDOMAIN" }
+    if rc == 4 { return "NOTIMP" }
+    if rc == 5 { return "REFUSED" }
+    if rc == 6 { return "YXDOMAIN" }
+    if rc == 7 { return "YXRRSET" }
+    if rc == 8 { return "NXRRSET" }
+    if rc == 9 { return "NOTAUTH" }
+    if rc == 10 { return "NOTZONE" }
+    if rc == 16 { return "BADVERS" }
+    if rc == 23 { return "BADCOOKIE" }
+    return ""
+}
+
+/// Append the name of a response code (`NOERROR`, `NXDOMAIN`, ...) or
+/// `RCODEnnn`.
+pub fn rcode_text(rc: i32, out: &mut bytes) {
+    let s = rcode_name_of(rc)
+    if len(s) > 0 {
+        std::append_str(out, &s)
+        return
+    }
+    std::append_str(out, "RCODE")
+    append_dec(out, rc as i64)
+}
+
+fn opcode_name_of(op: i32) -> str {
+    if op == 0 { return "QUERY" }
+    if op == 1 { return "IQUERY" }
+    if op == 2 { return "STATUS" }
+    if op == 4 { return "NOTIFY" }
+    if op == 5 { return "UPDATE" }
+    if op == 6 { return "DSO" }
+    return ""
+}
+
+/// Append the name of an opcode (`QUERY`, `IQUERY`, `STATUS`, `NOTIFY`,
+/// `UPDATE`, `DSO`) or `OPCODEnnn`.
+pub fn opcode_text(op: i32, out: &mut bytes) {
+    let s = opcode_name_of(op)
+    if len(s) > 0 {
+        std::append_str(out, &s)
+        return
+    }
+    std::append_str(out, "OPCODE")
+    append_dec(out, op as i64)
+}
+
+// A <character-string> in quotes: `"` and `\` escaped with a backslash,
+// bytes outside printable ASCII as \DDD.
+fn quoted_text(s: &[u8], out: &mut bytes) {
+    push(*out, '"')
+    escaped_text(s, out)
+    push(*out, '"')
+}
+
+fn escaped_text(s: &[u8], out: &mut bytes) {
+    for c in s {
+        if c == '"' || c == '\\' {
+            push(*out, '\\')
+            push(*out, c)
+        } else if c >= 32 && c < 127 {
+            push(*out, c)
+        } else {
+            append_dec3(out, c as i32)
+        }
+    }
+}
+
+fn hex_text(d: &[u8], out: &mut bytes) {
+    var k = 0
+    for c in d {
+        if k > 0 && k % 64 == 0 {
+            push(*out, ' ')
+        }
+        push(*out, hex_digit((c >> 4) as i32))
+        push(*out, hex_digit((c & 15) as i32))
+        k = k + 1
+    }
+}
+
+fn base64_text(d: &[u8], out: &mut bytes) {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let n = len(d)
+    var i = 0
+    while i + 3 <= n {
+        let v = ((d[i] as i32) << 16) | ((d[i + 1] as i32) << 8) | (d[i + 2] as i32)
+        push(*out, alphabet[(v >> 18) & 63])
+        push(*out, alphabet[(v >> 12) & 63])
+        push(*out, alphabet[(v >> 6) & 63])
+        push(*out, alphabet[v & 63])
+        i = i + 3
+    }
+    if n - i == 1 {
+        let v = (d[i] as i32) << 16
+        push(*out, alphabet[(v >> 18) & 63])
+        push(*out, alphabet[(v >> 12) & 63])
+        std::append_str(out, "==")
+    } else if n - i == 2 {
+        let v = ((d[i] as i32) << 16) | ((d[i + 1] as i32) << 8)
+        push(*out, alphabet[(v >> 18) & 63])
+        push(*out, alphabet[(v >> 12) & 63])
+        push(*out, alphabet[(v >> 6) & 63])
+        push(*out, '=')
+    }
+}
+
+fn svc_key_name_of(k: i32) -> str {
+    if k == 0 { return "mandatory" }
+    if k == 1 { return "alpn" }
+    if k == 2 { return "no-default-alpn" }
+    if k == 3 { return "port" }
+    if k == 4 { return "ipv4hint" }
+    if k == 5 { return "ech" }
+    if k == 6 { return "ipv6hint" }
+    if k == 7 { return "dohpath" }
+    if k == 8 { return "ohttp" }
+    if k == 10 { return "docpath" }
+    return ""
+}
+
+fn svc_key_text(k: i32, out: &mut bytes) {
+    let s = svc_key_name_of(k)
+    if len(s) > 0 {
+        std::append_str(out, &s)
+        return
+    }
+    std::append_str(out, "key")
+    append_dec(out, k as i64)
+}
+
+// One SvcParam value in RFC 9460 presentation form (quoted, as dnspython
+// writes it). The value has passed `svc_params_valid`.
+fn svc_value_text(k: i32, v: &[u8], out: &mut bytes) {
+    let n = len(v)
+    push(*out, '"')
+    if k == 0 {
+        var j = 0
+        while j < n {
+            if j > 0 {
+                push(*out, ',')
+            }
+            svc_key_text(get_u16(v, j), out)
+            j = j + 2
+        }
+    } else if k == 1 || k == 10 {
+        // A list of strings: commas and backslashes in an item get a
+        // backslash, and the result is escaped as a <character-string>.
+        var list: bytes = seq_new()
+        var j = 0
+        while j < n {
+            if j > 0 {
+                push(list, ',')
+            }
+            let l = v[j] as i32
+            for x in j + 1..j + 1 + l {
+                if v[x] == ',' || v[x] == '\\' {
+                    push(list, '\\')
+                }
+                push(list, v[x])
+            }
+            j = j + 1 + l
+        }
+        escaped_text(&list, out)
+    } else if k == 3 {
+        append_dec(out, get_u16(v, 0) as i64)
+    } else if k == 4 {
+        var j = 0
+        while j + 4 <= n {
+            if j > 0 {
+                push(*out, ',')
+            }
+            ipv4_text(v, j, out)
+            j = j + 4
+        }
+    } else if k == 6 {
+        var j = 0
+        while j + 16 <= n {
+            if j > 0 {
+                push(*out, ',')
+            }
+            ip_text(v[j:j + 16], out)
+            j = j + 16
+        }
+    } else if k == 5 {
+        base64_text(v, out)
+    } else {
+        escaped_text(v, out)
+    }
+    push(*out, '"')
+}
+
+/// Append the RDATA of a record of type `rtype` and class `rclass` in
+/// presentation form, as dnspython writes it: `10 mail.example.com.` for
+/// an MX record. A type without a typed form here, and RDATA that does not
+/// have its type's form, are written in the RFC 3597 generic form
+/// `\# 4 c0000201`.
+pub fn rdata_text(rtype: i32, rclass: i32, d: &[u8], out: &mut bytes) {
+    let r = Record { name: name_root(), rtype: rtype, rclass: rclass, ttl: 0, rdata: std::clone_bytes(d) }
+    match rdata(&r) {
+        A(a) => { ip_text(&a, out) }
+        Aaaa(a) => { ip_text(&a, out) }
+        Name(n) => { name_text(&n, out) }
+        Mx(p, x) => {
+            append_dec(out, p as i64)
+            push(*out, ' ')
+            name_text(&x, out)
+        }
+        Txt(strings) => {
+            for i in 0..len(strings) {
+                if i > 0 {
+                    push(*out, ' ')
+                }
+                quoted_text(&strings[i], out)
+            }
+        }
+        Soa(s) => {
+            name_text(&s.mname, out)
+            push(*out, ' ')
+            name_text(&s.rname, out)
+            push(*out, ' ')
+            append_dec(out, s.serial)
+            push(*out, ' ')
+            append_dec(out, s.refresh)
+            push(*out, ' ')
+            append_dec(out, s.retry)
+            push(*out, ' ')
+            append_dec(out, s.expire)
+            push(*out, ' ')
+            append_dec(out, s.minimum)
+        }
+        Srv(p, w, port, t) => {
+            append_dec(out, p as i64)
+            push(*out, ' ')
+            append_dec(out, w as i64)
+            push(*out, ' ')
+            append_dec(out, port as i64)
+            push(*out, ' ')
+            name_text(&t, out)
+        }
+        Caa(f, tag, value) => {
+            append_dec(out, f as i64)
+            push(*out, ' ')
+            escaped_text(&tag, out)
+            push(*out, ' ')
+            quoted_text(&value, out)
+        }
+        Svcb(p, t, params) => {
+            append_dec(out, p as i64)
+            push(*out, ' ')
+            name_text(&t, out)
+            for sp in &params {
+                push(*out, ' ')
+                svc_key_text(sp.key, out)
+                if len(sp.value) > 0 {
+                    push(*out, '=')
+                    svc_value_text(sp.key, &sp.value, out)
+                }
+            }
+        }
+        Minfo(a, b) => {
+            name_text(&a, out)
+            push(*out, ' ')
+            name_text(&b, out)
+        }
+        Unknown(raw) => { generic_text(&raw, out) }
+        Invalid => { generic_text(d, out) }
+    }
+}
+
+fn generic_text(d: &[u8], out: &mut bytes) {
+    std::append_str(out, "\\# ")
+    append_dec(out, len(d) as i64)
+    if len(d) > 0 {
+        push(*out, ' ')
+        hex_text(d, out)
+    }
+}
+
+/// Append a record in presentation form, as dig writes it, with tabs
+/// between the fields: `example.com.	300	IN	A	192.0.2.1`.
+pub fn record_text(r: &Record, out: &mut bytes) {
+    name_text(&r.name, out)
+    push(*out, '\t')
+    append_dec(out, r.ttl)
+    push(*out, '\t')
+    class_text(r.rclass, out)
+    push(*out, '\t')
+    type_text(r.rtype, out)
+    push(*out, '\t')
+    rdata_text(r.rtype, r.rclass, &r.rdata, out)
+}
+
+/// Append a question as dig writes it: `;example.com.		IN	A`.
+pub fn question_text(q: &Question, out: &mut bytes) {
+    push(*out, ';')
+    name_text(&q.name, out)
+    std::append_str(out, "\t\t")
+    class_text(q.qclass, out)
+    push(*out, '\t')
+    type_text(q.qtype, out)
+}
+
+fn section_text(title: &str, rs: &[Record], out: &mut bytes) {
+    if len(rs) == 0 {
+        return
+    }
+    std::append_str(out, "\n;; ")
+    std::append_str(out, title)
+    std::append_str(out, " SECTION:\n")
+    for i in 0..len(rs) {
+        let r = &rs[i]
+        record_text(r, out)
+        push(*out, '\n')
+    }
+}
+
+/// Append a whole message in dig's layout: the header line, the flags and
+/// counts, the EDNS pseudo-section, then each non-empty section.
+pub fn message_text(m: &Message, out: &mut bytes) {
+    let h = &m.header
+    std::append_str(out, ";; ->>HEADER<<- opcode: ")
+    opcode_text(h.opcode, out)
+    std::append_str(out, ", status: ")
+    rcode_text(h.rcode, out)
+    std::append_str(out, ", id: ")
+    append_dec(out, h.id as i64)
+    std::append_str(out, "\n;; flags:")
+    if h.qr { std::append_str(out, " qr") }
+    if h.aa { std::append_str(out, " aa") }
+    if h.tc { std::append_str(out, " tc") }
+    if h.rd { std::append_str(out, " rd") }
+    if h.ra { std::append_str(out, " ra") }
+    if h.ad { std::append_str(out, " ad") }
+    if h.cd { std::append_str(out, " cd") }
+    std::append_str(out, "; QUERY: ")
+    append_dec(out, len(m.questions) as i64)
+    std::append_str(out, ", ANSWER: ")
+    append_dec(out, len(m.answers) as i64)
+    std::append_str(out, ", AUTHORITY: ")
+    append_dec(out, len(m.authority) as i64)
+    std::append_str(out, ", ADDITIONAL: ")
+    var extra = 0
+    if m.edns.present {
+        extra = 1
+    }
+    append_dec(out, (len(m.additional) + extra) as i64)
+    push(*out, '\n')
+    if m.edns.present {
+        let e = &m.edns
+        std::append_str(out, "\n;; OPT PSEUDOSECTION:\n; EDNS: version: ")
+        append_dec(out, e.version as i64)
+        std::append_str(out, ", flags:")
+        if (e.flags & 32768) != 0 {
+            std::append_str(out, " do")
+        }
+        std::append_str(out, "; udp: ")
+        append_dec(out, e.udp_size as i64)
+        push(*out, '\n')
+        for o in &e.options {
+            std::append_str(out, "; OPT=")
+            append_dec(out, o.code as i64)
+            std::append_str(out, ": ")
+            hex_text(&o.data, out)
+            push(*out, '\n')
+        }
+    }
+    if len(m.questions) > 0 {
+        std::append_str(out, "\n;; QUESTION SECTION:\n")
+        for q in &m.questions {
+            question_text(q, out)
+            push(*out, '\n')
+        }
+    }
+    section_text("ANSWER", &m.answers, out)
+    section_text("AUTHORITY", &m.authority, out)
+    section_text("ADDITIONAL", &m.additional, out)
+}
+
+// ---------------------------------------------------------------------------
+// Resolver configuration and /etc/resolv.conf
+// ---------------------------------------------------------------------------
+
+/// What a resolver needs to know. Build one with `default_config`,
+/// `parse_resolv_conf` or `system_config`, and change fields freely.
+///   - `servers`: the name servers' addresses (4 or 16 bytes each), with
+///     their `ports` and IPv6 `scopes` (interface numbers, 0 for none) at
+///     the same index; use `config_add_server` to keep the three in step;
+///   - `search`: the search list, as wire-form names;
+///   - `ndots`: a name with at least this many dots is tried as given
+///     before the search list;
+///   - `timeout_ms`: how long to wait for one server's reply;
+///   - `attempts`: how many rounds over all servers before giving up;
+///   - `rotate`: start each lookup at the next server rather than the first;
+///   - `udp_size`: the EDNS UDP size to advertise (0: send no EDNS);
+///   - `tcp_only`: query over TCP from the start (`options use-vc`);
+///   - `recurse`: set RD in queries (true for a stub resolver);
+///   - `cache_size`: entries in the TTL cache (0: no cache);
+///   - `max_ttl`, `max_negative_ttl`: caps, in seconds, on how long an
+///     answer and a negative answer are cached.
+pub struct Config {
+    servers: [bytes],
+    ports: [i32],
+    scopes: [i32],
+    search: [bytes],
+    ndots: i32,
+    timeout_ms: i64,
+    attempts: i32,
+    rotate: bool,
+    udp_size: i32,
+    tcp_only: bool,
+    recurse: bool,
+    cache_size: i32,
+    max_ttl: i64,
+    max_negative_ttl: i64,
+}
+
+/// A configuration with no server, no search list and glibc's defaults:
+/// ndots 1, a 5 second timeout, 2 attempts. EDNS advertises 1232 bytes;
+/// the cache holds 512 answers for at most a day, negative ones for at
+/// most an hour.
+pub fn default_config() -> Config {
+    return Config { servers: seq_new(), ports: seq_new(), scopes: seq_new(), search: seq_new(), ndots: 1, timeout_ms: 5000, attempts: 2, rotate: false, udp_size: 1232, tcp_only: false, recurse: true, cache_size: 512, max_ttl: 86400, max_negative_ttl: 3600 }
+}
+
+/// A copy of a configuration.
+pub fn config_clone(c: &Config) -> Config {
+    var servers: [bytes] = seq_new()
+    for s in &c.servers {
+        push(servers, std::clone_bytes(s))
+    }
+    var search: [bytes] = seq_new()
+    for s in &c.search {
+        push(search, std::clone_bytes(s))
+    }
+    var ports: [i32] = seq_new()
+    for p in &c.ports {
+        push(ports, *p)
+    }
+    var scopes: [i32] = seq_new()
+    for p in &c.scopes {
+        push(scopes, *p)
+    }
+    return Config { servers: servers, ports: ports, scopes: scopes, search: search, ndots: c.ndots, timeout_ms: c.timeout_ms, attempts: c.attempts, rotate: c.rotate, udp_size: c.udp_size, tcp_only: c.tcp_only, recurse: c.recurse, cache_size: c.cache_size, max_ttl: c.max_ttl, max_negative_ttl: c.max_negative_ttl }
+}
+
+/// Add a server by its address text (`192.0.2.53`, `2001:db8::53`, or with
+/// a numeric zone, `fe80::1%2`) and port. Returns false, changing nothing,
+/// when the address does not parse or the port is not 1 to 65535.
+pub fn config_add_server(c: &mut Config, address: &[u8], port: i32) -> bool {
+    if port < 1 || port > 65535 {
+        return false
+    }
+    let n = len(address)
+    var cut = n
+    var scope = 0
+    for i in 0..n {
+        if address[i] == '%' && cut == n {
+            cut = i
+        }
+    }
+    if cut < n {
+        match std::parse_nonnegative_i64(address[cut + 1:n]) {
+            Some(v) => {
+                if v > 2147483647 {
+                    return false
+                }
+                scope = v as i32
+            }
+            None => { return false }
+        }
+    }
+    match ip_parse(address[0:cut]) {
+        Some(a) => {
+            if len(a) == 4 && cut < n {
+                return false
+            }
+            push(c.servers, a)
+            push(c.ports, port)
+            push(c.scopes, scope)
+            return true
+        }
+        None => { return false }
+    }
+}
+
+/// `config_add_server` for a `str` address.
+pub fn config_add_server_str(c: &mut Config, address: &str, port: i32) -> bool {
+    let b = std::bytes_from_str(address)
+    return config_add_server(c, &b, port)
+}
+
+/// Add a domain to the search list, from its text. Returns false when the
+/// name does not parse or the list already holds 32 domains.
+pub fn config_add_search(c: &mut Config, domain: &[u8]) -> bool {
+    if len(c.search) >= 32 {
+        return false
+    }
+    match name_parse(domain) {
+        Ok(n) => {
+            push(c.search, n)
+            return true
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn option_value(word: &[u8], name: &str) -> i32 {
+    let nb = std::bytes_from_str(name)
+    let p = len(nb)
+    if len(word) <= p + 1 || !std::bytes_starts_with_str(word, name) || word[p] != ':' {
+        return -1
+    }
+    match std::parse_nonnegative_i64(word[p + 1:len(word)]) {
+        Some(v) => {
+            if v > 1000000 {
+                return 1000000
+            }
+            return v as i32
+        }
+        None => { return -1 }
+    }
+}
+
+// Split a line into words separated by spaces and tabs.
+fn split_words(line: &[u8], out: &mut [bytes]) {
+    var i = 0
+    let n = len(line)
+    while i < n {
+        while i < n && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r') {
+            i = i + 1
+        }
+        let s = i
+        while i < n && line[i] != ' ' && line[i] != '\t' && line[i] != '\r' {
+            i = i + 1
+        }
+        if i > s {
+            push(*out, slice_copy(line, s, i))
+        }
+    }
+}
+
+/// Read the text of a resolv.conf file as glibc does:
+///   - `nameserver ADDR`: up to three servers, on port 53;
+///   - `search D...` and `domain D`: the search list (the last such line
+///     wins; `domain` gives a list of one);
+///   - `options`: `ndots:N` (at most 15), `timeout:N` seconds (at most 30),
+///     `attempts:N` (at most 5), `rotate`, `use-vc` (TCP only), `edns0`;
+///     others are ignored;
+///   - `#` and `;` start a comment; unknown lines are ignored.
+/// With no usable `nameserver` line the server is 127.0.0.1. The other
+/// fields keep `default_config`'s values. `LOCALDOMAIN`, `RES_OPTIONS`
+/// and the host name's domain are not consulted.
+pub fn parse_resolv_conf(text: &[u8]) -> Config {
+    var c = default_config()
+    var i = 0
+    let n = len(text)
+    while i < n {
+        var e = i
+        while e < n && text[e] != '\n' {
+            e = e + 1
+        }
+        var cut = e
+        for k in i..e {
+            if (text[k] == '#' || text[k] == ';') && cut == e {
+                cut = k
+            }
+        }
+        var words: [bytes] = seq_new()
+        split_words(text[i:cut], &mut words)
+        if len(words) >= 2 {
+            let key = &words[0]
+            if std::bytes_eq_str(key, "nameserver") {
+                if len(c.servers) < 3 {
+                    let ok = config_add_server(&mut c, &words[1], 53)
+                }
+            } else if std::bytes_eq_str(key, "search") || std::bytes_eq_str(key, "domain") {
+                c.search = seq_new()
+                var last = len(words)
+                if std::bytes_eq_str(key, "domain") {
+                    last = 2
+                }
+                for k in 1..last {
+                    let ok = config_add_search(&mut c, &words[k])
+                }
+            } else if std::bytes_eq_str(key, "options") {
+                for k in 1..len(words) {
+                    let w = &words[k]
+                    let nd = option_value(w, "ndots")
+                    let to = option_value(w, "timeout")
+                    let at = option_value(w, "attempts")
+                    if nd >= 0 {
+                        c.ndots = nd
+                        if nd > 15 {
+                            c.ndots = 15
+                        }
+                    } else if to >= 0 {
+                        var t = to
+                        if t > 30 {
+                            t = 30
+                        }
+                        if t < 1 {
+                            t = 1
+                        }
+                        c.timeout_ms = (t as i64) * 1000
+                    } else if at >= 0 {
+                        var a = at
+                        if a > 5 {
+                            a = 5
+                        }
+                        if a < 1 {
+                            a = 1
+                        }
+                        c.attempts = a
+                    } else if std::bytes_eq_str(w, "rotate") {
+                        c.rotate = true
+                    } else if std::bytes_eq_str(w, "use-vc") || std::bytes_eq_str(w, "usevc") {
+                        c.tcp_only = true
+                    } else if std::bytes_eq_str(w, "edns0") {
+                        if c.udp_size == 0 {
+                            c.udp_size = 1232
+                        }
+                    }
+                }
+            }
+        }
+        i = e + 1
+    }
+    if len(c.servers) == 0 {
+        let ok = config_add_server_str(&mut c, "127.0.0.1", 53)
+    }
+    return c
+}
+
+/// Read a resolv.conf file. A file that cannot be read gives the same as
+/// an empty one: 127.0.0.1 and the defaults.
+pub fn load_resolv_conf(path: &str) -> Config {
+    match fs::read_all(path) {
+        Ok(data) => { return parse_resolv_conf(&data) }
+        Err(e) => {
+            var empty: bytes = seq_new()
+            return parse_resolv_conf(&empty)
+        }
+    }
+}
+
+/// `load_resolv_conf("/etc/resolv.conf")`.
+pub fn system_config() -> Config {
+    return load_resolv_conf("/etc/resolv.conf")
+}
+
+// ---------------------------------------------------------------------------
+// /etc/hosts
+// ---------------------------------------------------------------------------
+
+/// One line of a hosts file: an address (4 or 16 bytes) and its names, the
+/// first being the canonical one, as written.
+pub struct HostEntry {
+    address: bytes,
+    names: [bytes],
+}
+
+/// The entries of a hosts file, in file order.
+pub struct Hosts {
+    entries: [HostEntry],
+}
+
+/// Read the text of a hosts file: `ADDRESS NAME [ALIAS...]` per line, `#`
+/// to the end of a line is a comment. Lines whose address does not parse
+/// are skipped; an IPv6 zone (`%eth0`) is dropped.
+pub fn hosts_parse(text: &[u8]) -> Hosts {
+    var h = Hosts { entries: seq_new() }
+    var i = 0
+    let n = len(text)
+    while i < n {
+        var e = i
+        while e < n && text[e] != '\n' {
+            e = e + 1
+        }
+        var cut = e
+        for k in i..e {
+            if text[k] == '#' && cut == e {
+                cut = k
+            }
+        }
+        var words: [bytes] = seq_new()
+        split_words(text[i:cut], &mut words)
+        if len(words) >= 2 {
+            let w0 = &words[0]
+            var at = len(w0)
+            for k in 0..len(w0) {
+                if w0[k] == '%' && at == len(w0) {
+                    at = k
+                }
+            }
+            match ip_parse(w0[0:at]) {
+                Some(a) => {
+                    var names: [bytes] = seq_new()
+                    for k in 1..len(words) {
+                        push(names, std::clone_bytes(&words[k]))
+                    }
+                    push(h.entries, HostEntry { address: a, names: names })
+                }
+                None => { }
+            }
+        }
+        i = e + 1
+    }
+    return h
+}
+
+/// Read a hosts file; one that cannot be read gives no entries.
+pub fn hosts_load(path: &str) -> Hosts {
+    match fs::read_all(path) {
+        Ok(data) => { return hosts_parse(&data) }
+        Err(e) => { return Hosts { entries: seq_new() } }
+    }
+}
+
+/// `hosts_load("/etc/hosts")`.
+pub fn system_hosts() -> Hosts {
+    return hosts_load("/etc/hosts")
+}
+
+fn host_name_eq(a: &[u8], b: &[u8]) -> bool {
+    var na = len(a)
+    var nb = len(b)
+    if na > 1 && a[na - 1] == '.' {
+        na = na - 1
+    }
+    if nb > 1 && b[nb - 1] == '.' {
+        nb = nb - 1
+    }
+    return std::bytes_eq_ignore_ascii_case(a[0:na], b[0:nb])
+}
+
+/// The addresses of `name` (ignoring case and a final dot), in file order
+/// and without repeats, appended to `out`: IPv4 for `family` 4, IPv6 for 6,
+/// both for 0. Returns how many were added.
+pub fn hosts_lookup(h: &Hosts, name: &[u8], family: i32, out: &mut [bytes]) -> i32 {
+    var added = 0
+    for e in &h.entries {
+        let a = &e.address
+        if (family == 4 && len(a) != 4) || (family == 6 && len(a) != 16) {
+            continue
+        }
+        var hit = false
+        for nm in &e.names {
+            if host_name_eq(nm, name) {
+                hit = true
+            }
+        }
+        if !hit {
+            continue
+        }
+        var seen = false
+        for x in &out {
+            if std::bytes_eq(x, a) {
+                seen = true
+            }
+        }
+        if !seen {
+            push(*out, std::clone_bytes(a))
+            added = added + 1
+        }
+    }
+    return added
+}
+
+/// The canonical name (the first name of the first line that lists
+/// `name`), appended to `out`. False if no line lists it.
+pub fn hosts_canonical(h: &Hosts, name: &[u8], out: &mut bytes) -> bool {
+    for e in &h.entries {
+        for nm in &e.names {
+            if host_name_eq(nm, name) {
+                std::append_bytes(out, &e.names[0])
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// The canonical name of the first line with address `addr`, appended to
+/// `out`. False if there is none.
+pub fn hosts_reverse(h: &Hosts, addr: &[u8], out: &mut bytes) -> bool {
+    for e in &h.entries {
+        if std::bytes_eq(&e.address, addr) {
+            std::append_bytes(out, &e.names[0])
+            return true
+        }
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// Answers and the cache
+// ---------------------------------------------------------------------------
+
+/// How a lookup ended.
+///   - `Found`: `records` holds the answer;
+///   - `NxDomain`: the name does not exist;
+///   - `NoData`: the name exists but has no records of the type;
+///   - `ServFail`, `Refused`: every server failed or refused to answer;
+///   - `Timeout`: no server answered in time;
+///   - `Unreachable`: no server could be reached (refused port, reset);
+///   - `BadResponse`: servers answered with malformed messages or codes
+///     such as FORMERR and NOTIMP;
+///   - `BadName`: the name is not a valid domain name;
+///   - `NoServers`: the configuration has no server;
+///   - `Failed`: the system refused a socket or random numbers.
+pub enum Status {
+    Found,
+    NxDomain,
+    NoData,
+    ServFail,
+    Refused,
+    Timeout,
+    Unreachable,
+    BadResponse,
+    BadName,
+    NoServers,
+    Failed,
+}
+
+/// A short description of a `Status`.
+pub fn status_text(s: Status) -> str {
+    match s {
+        Found => { return "found" }
+        NxDomain => { return "no such name" }
+        NoData => { return "no records of that type" }
+        ServFail => { return "server failure" }
+        Refused => { return "refused" }
+        Timeout => { return "timed out" }
+        Unreachable => { return "servers unreachable" }
+        BadResponse => { return "bad response" }
+        BadName => { return "bad name" }
+        NoServers => { return "no servers" }
+        Failed => { return "system error" }
+    }
+}
+
+/// Whether a status is `Found`.
+pub fn status_found(s: Status) -> bool {
+    match s {
+        Found => { return true }
+        _ => { return false }
+    }
+}
+
+fn status_code(s: Status) -> i32 {
+    match s {
+        Found => { return 0 }
+        NxDomain => { return 1 }
+        NoData => { return 2 }
+        ServFail => { return 3 }
+        Refused => { return 4 }
+        Timeout => { return 5 }
+        Unreachable => { return 6 }
+        BadResponse => { return 7 }
+        BadName => { return 8 }
+        NoServers => { return 9 }
+        Failed => { return 10 }
+    }
+}
+
+/// The outcome of a lookup.
+///   - `status`, and `rcode` of the last response (-1 if none);
+///   - `qname`: the name that gave the outcome (after the search list);
+///   - `canonical`: the name the records belong to, after CNAMEs;
+///   - `records`: the records of the asked type at `canonical`;
+///   - `chain`: the CNAME records followed, in order;
+///   - `ttl`: seconds the outcome may be cached: the smallest TTL of the
+///     records and the chain, or for a negative answer the SOA's (RFC 2308);
+///     0 when unknown;
+///   - `response`: the last response in wire form (empty from the cache);
+///   - `server`: the index of the server that answered (-1 if none), `tcp`
+///     whether it answered over TCP, `queries` how many were sent, and
+///     `from_cache` whether the outcome came from the cache.
+pub struct Answer {
+    status: Status,
+    rcode: i32,
+    qname: bytes,
+    qtype: i32,
+    qclass: i32,
+    canonical: bytes,
+    records: [Record],
+    chain: [Record],
+    ttl: i64,
+    response: bytes,
+    server: i32,
+    tcp: bool,
+    queries: i32,
+    from_cache: bool,
+}
+
+fn answer_empty(status: Status, qname: &[u8], qtype: i32, qclass: i32) -> Answer {
+    return Answer { status: status, rcode: -1, qname: std::clone_bytes(qname), qtype: qtype, qclass: qclass, canonical: std::clone_bytes(qname), records: seq_new(), chain: seq_new(), ttl: 0, response: seq_new(), server: -1, tcp: false, queries: 0, from_cache: false }
+}
+
+/// A copy of an answer.
+pub fn answer_clone(a: &Answer) -> Answer {
+    var records: [Record] = seq_new()
+    for r in &a.records {
+        push(records, record_clone(r))
+    }
+    var chain: [Record] = seq_new()
+    for r in &a.chain {
+        push(chain, record_clone(r))
+    }
+    return Answer { status: a.status, rcode: a.rcode, qname: std::clone_bytes(&a.qname), qtype: a.qtype, qclass: a.qclass, canonical: std::clone_bytes(&a.canonical), records: records, chain: chain, ttl: a.ttl, response: std::clone_bytes(&a.response), server: a.server, tcp: a.tcp, queries: a.queries, from_cache: a.from_cache }
+}
+
+/// The addresses of the A and AAAA records of an answer, appended to
+/// `out`. Returns how many were added.
+pub fn answer_addresses(a: &Answer, out: &mut [bytes]) -> i32 {
+    var added = 0
+    for r in &a.records {
+        var addr: bytes = seq_new()
+        if record_address(r, &mut addr) {
+            push(*out, addr)
+            added = added + 1
+        }
+    }
+    return added
+}
+
+/// Append an answer in a few lines: the status, the CNAME chain and the
+/// records, in presentation form.
+pub fn answer_text(a: &Answer, out: &mut bytes) {
+    std::append_str(out, ";; ")
+    std::append_str(out, &status_text(a.status))
+    std::append_str(out, ": ")
+    name_text(&a.qname, out)
+    push(*out, ' ')
+    type_text(a.qtype, out)
+    std::append_str(out, ", ttl ")
+    append_dec(out, a.ttl)
+    if a.from_cache {
+        std::append_str(out, ", from cache")
+    }
+    push(*out, '\n')
+    for r in &a.chain {
+        record_text(r, out)
+        push(*out, '\n')
+    }
+    for r in &a.records {
+        record_text(r, out)
+        push(*out, '\n')
+    }
+}
+
+struct CacheEntry {
+    stored: i64,
+    expires: i64,
+    answer: Answer,
+}
+
+/// A cache of lookup outcomes keyed by name, type and class. It keeps
+/// `Found`, `NxDomain` and `NoData` outcomes for their TTL. Time is given
+/// by the caller, in milliseconds, so it can be tested and driven by any
+/// clock.
+pub struct Cache {
+    map: Map<CacheEntry>,
+    capacity: i32,
+    max_ttl: i64,
+    max_negative_ttl: i64,
+    hits: i64,
+    misses: i64,
+}
+
+/// A cache of at most `capacity` entries (0: it keeps nothing) that keeps
+/// answers at most `max_ttl` seconds and negative answers at most
+/// `max_negative_ttl` seconds.
+pub fn cache_new(capacity: i32, max_ttl: i64, max_negative_ttl: i64) -> Cache {
+    return Cache { map: std::map_new(), capacity: capacity, max_ttl: max_ttl, max_negative_ttl: max_negative_ttl, hits: 0, misses: 0 }
+}
+
+fn cache_key(name: &[u8], qtype: i32, qclass: i32) -> bytes {
+    var k = name_lower(name)
+    put_u16(&mut k, qtype)
+    put_u16(&mut k, qclass)
+    return k
+}
+
+/// The number of entries, expired ones included until they are noticed.
+pub fn cache_len(c: &Cache) -> i32 {
+    return std::map_len(&c.map)
+}
+
+/// Drop every entry.
+pub fn cache_clear(c: &mut Cache) {
+    c.map = std::map_new()
+}
+
+/// The cached outcome for a name, type and class at time `now_ms`, with
+/// its TTLs (the answer's and each record's) reduced by the time spent in
+/// the cache, and `from_cache` set. An expired entry is dropped.
+pub fn cache_get(c: &mut Cache, name: &[u8], qtype: i32, qclass: i32, now_ms: i64) -> Option<Answer> {
+    let key = cache_key(name, qtype, qclass)
+    let at = std::map_index(&c.map, &key)
+    if at < 0 {
+        c.misses = c.misses + 1
+        return Option::None
+    }
+    if c.map.values[at].expires <= now_ms {
+        let r = std::map_remove(&mut c.map, &key)
+        c.misses = c.misses + 1
+        return Option::None
+    }
+    c.hits = c.hits + 1
+    let e = &c.map.values[at]
+    var a = answer_clone(&e.answer)
+    // Whole seconds spent in the cache, rounded up, so record TTLs never
+    // outlast the answer's.
+    let elapsed = (now_ms - e.stored + 999) / 1000
+    a.ttl = (e.expires - now_ms) / 1000
+    a.from_cache = true
+    a.response = seq_new()
+    for r in &mut a.records {
+        r.ttl = r.ttl - elapsed
+        if r.ttl < 0 {
+            r.ttl = 0
+        }
+    }
+    for r in &mut a.chain {
+        r.ttl = r.ttl - elapsed
+        if r.ttl < 0 {
+            r.ttl = 0
+        }
+    }
+    return Option::Some(a)
+}
+
+/// Store an outcome at time `now_ms` under its `qname`, type and class.
+/// Only `Found`, `NxDomain` and `NoData` outcomes with a TTL above zero
+/// are kept, for their TTL capped by the cache's limits. When the cache
+/// is full, expired entries go first, then the one closest to expiry.
+/// Returns whether it was stored.
+pub fn cache_put(c: &mut Cache, a: &Answer, now_ms: i64) -> bool {
+    if c.capacity <= 0 || a.ttl <= 0 {
+        return false
+    }
+    var cap = c.max_ttl
+    match a.status {
+        Found => { }
+        NxDomain => { cap = c.max_negative_ttl }
+        NoData => { cap = c.max_negative_ttl }
+        _ => { return false }
+    }
+    var ttl = a.ttl
+    if ttl > cap {
+        ttl = cap
+    }
+    if ttl <= 0 {
+        return false
+    }
+    let key = cache_key(&a.qname, a.qtype, a.qclass)
+    if std::map_index(&c.map, &key) < 0 && std::map_len(&c.map) >= c.capacity {
+        cache_evict(c, now_ms)
+    }
+    var copy = answer_clone(a)
+    copy.response = seq_new()
+    let x = std::map_put(&mut c.map, &key, CacheEntry { stored: now_ms, expires: now_ms + ttl * 1000, answer: copy })
+    return true
+}
+
+fn cache_evict(c: &mut Cache, now_ms: i64) {
+    // Drop the expired entries; if none, the one that expires first.
+    var dead: [bytes] = seq_new()
+    var soonest = -1
+    var soonest_at: i64 = 0
+    for i in 0..std::map_len(&c.map) {
+        let exp = c.map.values[i].expires
+        if exp <= now_ms {
+            push(dead, std::clone_bytes(&c.map.keys[i]))
+        } else if soonest < 0 || exp < soonest_at {
+            soonest = i
+            soonest_at = exp
+        }
+    }
+    if len(dead) == 0 && soonest >= 0 {
+        push(dead, std::clone_bytes(&c.map.keys[soonest]))
+    }
+    for k in &dead {
+        let r = std::map_remove(&mut c.map, k)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The resolver state machine
+// ---------------------------------------------------------------------------
+
+/// Per-lookup choices.
+///   - `search`: apply the search list and ndots to a name without a final
+///     dot;
+///   - `chase`: follow CNAMEs to the records of the asked type, querying
+///     again when a response stops part-way;
+///   - `use_cache`: consult and fill the cache;
+///   - `qclass`: the class to ask for (1, IN).
+pub struct Options {
+    search: bool,
+    chase: bool,
+    use_cache: bool,
+    qclass: i32,
+}
+
+/// Search, chase and cache on; class IN.
+pub fn default_options() -> Options {
+    return Options { search: true, chase: true, use_cache: true, qclass: 1 }
+}
+
+/// Options for a dig-like query: the name exactly as given, no CNAME
+/// chasing, no cache.
+pub fn exact_options() -> Options {
+    return Options { search: false, chase: false, use_cache: false, qclass: 1 }
+}
+
+/// What a `Transaction` wants done next.
+///   - `Send`: open a new socket to server `tx.server` (UDP, or TCP when
+///     `tx.tcp`), send `tx.query` (over TCP, behind a 2-byte length), close
+///     any earlier socket, and call `tx_timeout` at `tx.deadline`;
+///   - `Wait`: keep waiting on the current socket until `tx.deadline`;
+///   - `Finished`: the outcome is ready: take it with `tx_take`.
+pub enum Action {
+    Send,
+    Wait,
+    Finished,
+}
+
+/// Whether an action is `Wait`.
+pub fn action_is_wait(a: Action) -> bool {
+    match a {
+        Wait => { return true }
+        _ => { return false }
+    }
+}
+
+/// One lookup, as a state machine that does no I/O. Its fields are public
+/// for the driver: read `server`, `tcp`, `query` and `deadline` after a
+/// `Send`; treat the rest as private.
+pub struct Transaction {
+    config: Config,
+    opts: Options,
+    qtype: i32,
+    candidates: [bytes],
+    cand: i32,
+    qname: bytes,
+    chain: [Record],
+    hops: i32,
+    first_server: i32,
+    server: i32,
+    tried: i32,
+    round: i32,
+    tcp: bool,
+    edns: bool,
+    id: i32,
+    query: bytes,
+    deadline: i64,
+    queries: i32,
+    ignored: i32,
+    got_servfail: bool,
+    got_refused: bool,
+    got_bad: bool,
+    got_timeout: bool,
+    got_unreachable: bool,
+    best_nodata: [Answer],
+    best_fail: [Answer],
+    best_nx: [Answer],
+    finished: bool,
+    result: [Answer],
+}
+
+fn count_dots(text: &[u8]) -> i32 {
+    var dots = 0
+    var i = 0
+    let n = len(text)
+    while i < n {
+        if text[i] == '\\' {
+            i = i + 2
+            continue
+        }
+        if text[i] == '.' && i < n - 1 {
+            dots = dots + 1
+        }
+        i = i + 1
+    }
+    return dots
+}
+
+fn ends_with_dot(text: &[u8]) -> bool {
+    let n = len(text)
+    if n == 0 || text[n - 1] != '.' {
+        return false
+    }
+    // An escaped final dot (`a\.`) is part of a label.
+    var slashes = 0
+    var i = n - 2
+    while i >= 0 && text[i] == '\\' {
+        slashes = slashes + 1
+        i = i - 1
+    }
+    return slashes % 2 == 0
+}
+
+/// The names a lookup of `text` tries, in order, as glibc forms them: a
+/// name with a final dot is tried alone; one with at least `ndots` dots is
+/// tried as given, then under each search domain; one with fewer is tried
+/// under each search domain, then as given. Without `search` only the
+/// name as given. Empty if the name does not parse.
+pub fn search_names(c: &Config, text: &[u8], search: bool) -> [bytes] {
+    var out: [bytes] = seq_new()
+    var base: bytes = seq_new()
+    match name_parse(text) {
+        Ok(n) => { base = n }
+        Err(e) => { return out }
+    }
+    if !search || ends_with_dot(text) || len(c.search) == 0 {
+        push(out, base)
+        return out
+    }
+    let as_is_first = count_dots(text) >= c.ndots
+    if as_is_first {
+        push(out, std::clone_bytes(&base))
+    }
+    for d in &c.search {
+        match name_concat(&base, d) {
+            Ok(full) => { push(out, full) }
+            Err(e) => { }
+        }
+    }
+    if !as_is_first {
+        push(out, base)
+    }
+    return out
+}
+
+/// A transaction for `name` (presentation text) and `qtype`, with its own
+/// copy of the configuration. `first_server` is the index of the server to
+/// try first (for rotation). Nothing happens until `tx_start`.
+pub fn transaction_new(c: &Config, name: &[u8], qtype: i32, opts: Options, first_server: i32) -> Transaction {
+    let names = search_names(c, name, opts.search)
+    var first = 0
+    if len(c.servers) > 0 && first_server > 0 {
+        first = first_server % len(c.servers)
+    }
+    return Transaction { config: config_clone(c), opts: opts, qtype: qtype, candidates: names, cand: 0, qname: seq_new(), chain: seq_new(), hops: 0, first_server: first, server: first, tried: 0, round: 0, tcp: false, edns: false, id: 0, query: seq_new(), deadline: 0, queries: 0, ignored: 0, got_servfail: false, got_refused: false, got_bad: false, got_timeout: false, got_unreachable: false, best_nodata: seq_new(), best_fail: seq_new(), best_nx: seq_new(), finished: false, result: seq_new() }
+}
+
+/// A finished transaction that holds nothing (a placeholder).
+pub fn transaction_empty() -> Transaction {
+    var c = default_config()
+    c.cache_size = 0
+    let empty: bytes = seq_new()
+    var tx = transaction_new(&c, &empty, 1, default_options(), 0)
+    tx.finished = true
+    return tx
+}
+
+/// Begin: consult the cache, or ask for the first query to be sent.
+pub fn tx_start(tx: &mut Transaction, cache: &mut Cache, now: i64) -> Action {
+    if tx.finished {
+        return Action::Finished
+    }
+    if len(tx.candidates) == 0 {
+        return fail_with(tx, Status::BadName)
+    }
+    tx.cand = 0
+    return begin_candidate(tx, cache, now)
+}
+
+/// The outcome of a finished transaction, once.
+pub fn tx_take(tx: &mut Transaction) -> Option<Answer> {
+    return pop(tx.result)
+}
+
+fn fail_with(tx: &mut Transaction, st: Status) -> Action {
+    let a = answer_empty(st, &tx.qname, tx.qtype, tx.opts.qclass)
+    return finish(tx, a)
+}
+
+fn finish(tx: &mut Transaction, a: Answer) -> Action {
+    var ans = a
+    ans.queries = tx.queries
+    tx.result = seq_new()
+    push(tx.result, ans)
+    tx.finished = true
+    return Action::Finished
+}
+
+fn begin_candidate(tx: &mut Transaction, cache: &mut Cache, now: i64) -> Action {
+    if tx.cand >= len(tx.candidates) {
+        return finish_search(tx)
+    }
+    {
+        let c = &tx.candidates[tx.cand]
+        let copy = std::clone_bytes(c)
+        tx.qname = copy
+    }
+    tx.chain = seq_new()
+    tx.hops = 0
+    return begin_name(tx, cache, now)
+}
+
+fn begin_name(tx: &mut Transaction, cache: &mut Cache, now: i64) -> Action {
+    if tx.opts.use_cache && tx.hops == 0 {
+        let hit = cache_get(cache, &tx.qname, tx.qtype, tx.opts.qclass, now)
+        match hit {
+            Some(a) => {
+                // Report the name as asked this time, not as it was cached.
+                var hit = a
+                hit.qname = std::clone_bytes(&tx.qname)
+                if status_found(hit.status) {
+                    return finish(tx, hit)
+                }
+                return negative(tx, cache, hit, false, now)
+            }
+            None => { }
+        }
+    }
+    tx.got_servfail = false
+    tx.got_refused = false
+    tx.got_bad = false
+    tx.got_timeout = false
+    tx.got_unreachable = false
+    if len(tx.config.servers) == 0 {
+        return fail_with(tx, Status::NoServers)
+    }
+    tx.server = tx.first_server
+    tx.tried = 0
+    tx.round = 0
+    tx.tcp = tx.config.tcp_only
+    tx.edns = tx.config.udp_size > 0
+    return send_query(tx, now)
+}
+
+fn send_query(tx: &mut Transaction, now: i64) -> Action {
+    var id = 0
+    match crypto::random_bytes(2) {
+        Ok(r) => { id = ((r[0] as i32) << 8) | (r[1] as i32) }
+        Err(e) => { return fail_with(tx, Status::Failed) }
+    }
+    tx.id = id
+    var size = 0
+    if tx.edns {
+        size = tx.config.udp_size
+    }
+    let q = query_new(&tx.qname, tx.qtype, tx.opts.qclass, id, tx.config.recurse, size)
+    match encode(&q) {
+        Ok(w) => { tx.query = w }
+        Err(e) => { return fail_with(tx, Status::BadName) }
+    }
+    tx.deadline = now + tx.config.timeout_ms
+    tx.queries = tx.queries + 1
+    return Action::Send
+}
+
+// The current server gave no usable answer: move to the next one, or give
+// up on this name after `attempts` rounds.
+fn next_server(tx: &mut Transaction, cache: &mut Cache, now: i64) -> Action {
+    let n = len(tx.config.servers)
+    tx.tried = tx.tried + 1
+    if tx.tried >= n {
+        tx.tried = 0
+        tx.round = tx.round + 1
+    }
+    if tx.round >= tx.config.attempts {
+        return name_failed(tx, cache, now)
+    }
+    tx.server = (tx.server + 1) % n
+    tx.tcp = tx.config.tcp_only
+    tx.edns = tx.config.udp_size > 0
+    return send_query(tx, now)
+}
+
+fn name_failed(tx: &mut Transaction, cache: &mut Cache, now: i64) -> Action {
+    var st = Status::Unreachable
+    if tx.got_servfail {
+        st = Status::ServFail
+    } else if tx.got_refused {
+        st = Status::Refused
+    } else if tx.got_bad {
+        st = Status::BadResponse
+    } else if tx.got_timeout {
+        st = Status::Timeout
+    }
+    var a = answer_empty(st, &tx.qname, tx.qtype, tx.opts.qclass)
+    if len(tx.chain) > 0 {
+        a.qname = std::clone_bytes(&tx.candidates[tx.cand])
+        for r in &tx.chain {
+            push(a.chain, record_clone(r))
+        }
+        return finish(tx, a)
+    }
+    if !tx.got_servfail && !tx.got_refused {
+        // No server could tell us anything: the search would only fail the
+        // same way, so stop here.
+        return finish(tx, a)
+    }
+    if len(tx.best_fail) == 0 {
+        push(tx.best_fail, a)
+    }
+    tx.cand = tx.cand + 1
+    return begin_candidate(tx, cache, now)
+}
+
+// A negative outcome (NXDOMAIN or NODATA) for the current candidate.
+fn negative(tx: &mut Transaction, cache: &mut Cache, a: Answer, store: bool, now: i64) -> Action {
+    if store && tx.opts.use_cache {
+        let x = cache_put(cache, &a, now)
+    }
+    if len(a.chain) > 0 {
+        // The candidate exists (it is an alias): no further search.
+        return finish(tx, a)
+    }
+    match a.status {
+        NoData => {
+            if len(tx.best_nodata) == 0 {
+                push(tx.best_nodata, a)
+            }
+        }
+        _ => {
+            if len(tx.best_nx) == 0 {
+                push(tx.best_nx, a)
+            }
+        }
+    }
+    tx.cand = tx.cand + 1
+    return begin_candidate(tx, cache, now)
+}
+
+fn finish_search(tx: &mut Transaction) -> Action {
+    match pop(tx.best_nodata) {
+        Some(a) => { return finish(tx, a) }
+        None => { }
+    }
+    match pop(tx.best_fail) {
+        Some(a) => { return finish(tx, a) }
+        None => { }
+    }
+    match pop(tx.best_nx) {
+        Some(a) => { return finish(tx, a) }
+        None => { }
+    }
+    return fail_with(tx, Status::BadName)
+}
+
+/// The socket for the current query timed out (call it at `tx.deadline`).
+/// A call before the deadline is ignored (`Wait`).
+pub fn tx_timeout(tx: &mut Transaction, cache: &mut Cache, now: i64) -> Action {
+    if tx.finished {
+        return Action::Finished
+    }
+    if now < tx.deadline {
+        return Action::Wait
+    }
+    tx.got_timeout = true
+    return next_server(tx, cache, now)
+}
+
+/// The socket for the current query failed: the server refused the port
+/// (ICMP), reset or closed the TCP connection, or the socket could not be
+/// made. The next server is tried.
+pub fn tx_failed(tx: &mut Transaction, cache: &mut Cache, now: i64) -> Action {
+    if tx.finished {
+        return Action::Finished
+    }
+    tx.got_unreachable = true
+    return next_server(tx, cache, now)
+}
+
+fn ttl_value(t: i64) -> i64 {
+    // RFC 2181 8: a TTL with the top bit set is taken as zero.
+    if t > 2147483647 || t < 0 {
+        return 0
+    }
+    return t
+}
+
+/// A reply arrived on the current socket (a UDP datagram, or one TCP
+/// message without its length). Replies that do not answer the query (wrong
+/// id, not a response, another question) are ignored and the transaction
+/// keeps waiting; a truncated UDP reply asks for the query again over TCP;
+/// SERVFAIL, REFUSED and malformed replies move to the next server; a
+/// FORMERR, NOTIMP or BADVERS reply to a query with EDNS repeats it without.
+pub fn tx_reply(tx: &mut Transaction, cache: &mut Cache, data: &[u8], now: i64) -> Action {
+    if tx.finished {
+        return Action::Finished
+    }
+    let n = len(data)
+    if n < 12 || get_u16(data, 0) != tx.id || (data[2] & 128) == 0 || ((data[2] >> 3) & 15) != 0 {
+        tx.ignored = tx.ignored + 1
+        return Action::Wait
+    }
+    var m = message_new()
+    match decode(data) {
+        Ok(x) => { m = x }
+        Err(e) => {
+            // A truncated answer may be cut mid-record: TCP will tell.
+            if (data[2] & 2) != 0 && !tx.tcp {
+                tx.tcp = true
+                return send_query(tx, now)
+            }
+            // Over UDP anyone can inject a datagram that fails to decode:
+            // keep waiting for the real answer. Over TCP the server sent it.
+            if !tx.tcp {
+                tx.ignored = tx.ignored + 1
+                return Action::Wait
+            }
+            tx.got_bad = true
+            return next_server(tx, cache, now)
+        }
+    }
+    let rc = m.header.rcode
+    if len(m.questions) == 1 {
+        let q = &m.questions[0]
+        if q.qtype != tx.qtype || q.qclass != tx.opts.qclass || !name_eq(&q.name, &tx.qname) {
+            tx.ignored = tx.ignored + 1
+            return Action::Wait
+        }
+    } else if len(m.questions) != 0 || rc == 0 {
+        tx.ignored = tx.ignored + 1
+        return Action::Wait
+    }
+    if m.header.tc && !tx.tcp {
+        tx.tcp = true
+        return send_query(tx, now)
+    }
+    if tx.edns && (rc == 1 || rc == 4 || rc == 16) {
+        tx.edns = false
+        return send_query(tx, now)
+    }
+    if rc == 2 {
+        tx.got_servfail = true
+        return next_server(tx, cache, now)
+    }
+    if rc == 5 {
+        tx.got_refused = true
+        return next_server(tx, cache, now)
+    }
+    if (rc != 0 && rc != 3) || len(m.questions) == 0 {
+        tx.got_bad = true
+        return next_server(tx, cache, now)
+    }
+    return process(tx, cache, &m, data, now)
+}
+
+fn soa_negative_ttl(m: &Message) -> i64 {
+    for r in &m.authority {
+        if r.rtype == 6 {
+            let d = &r.rdata
+            let p = name_end(d, 0)
+            if p < 0 {
+                return 0
+            }
+            let q = name_end(d, p)
+            if q < 0 || len(d) - q != 20 {
+                return 0
+            }
+            let minimum = ttl_value(get_u32(d, q + 16))
+            let t = ttl_value(r.ttl)
+            if minimum < t {
+                return minimum
+            }
+            return t
+        }
+    }
+    return 0
+}
+
+fn process(tx: &mut Transaction, cache: &mut Cache, m: &Message, data: &[u8], now: i64) -> Action {
+    let rc = m.header.rcode
+    let qclass = tx.opts.qclass
+    var target = std::clone_bytes(&tx.qname)
+    let before = len(tx.chain)
+    if tx.opts.chase && tx.qtype != 5 && tx.qtype != 255 {
+        var steps = 0
+        var moved = true
+        while moved && steps < 16 {
+            moved = false
+            for r in &m.answers {
+                if !moved && r.rtype == 5 && (r.rclass == qclass || qclass == 255) && name_eq(&r.name, &target) {
+                    var next: bytes = seq_new()
+                    if record_target(r, &mut next) {
+                        push(tx.chain, record_clone(r))
+                        target = next
+                        moved = true
+                    }
+                }
+            }
+            steps = steps + 1
+        }
+    }
+    var records: [Record] = seq_new()
+    for r in &m.answers {
+        let type_ok = r.rtype == tx.qtype || (tx.qtype == 255 && r.rtype != 41)
+        let class_ok = r.rclass == qclass || qclass == 255
+        if type_ok && class_ok && name_eq(&r.name, &target) {
+            push(records, record_clone(r))
+        }
+    }
+    var a = answer_empty(Status::Found, &tx.candidates[tx.cand], tx.qtype, qclass)
+    a.rcode = rc
+    a.canonical = std::clone_bytes(&target)
+    a.response = std::clone_bytes(data)
+    a.server = tx.server
+    a.tcp = tx.tcp
+    for r in &tx.chain {
+        push(a.chain, record_clone(r))
+    }
+    if len(records) > 0 {
+        var ttl: i64 = -1
+        for r in &records {
+            let t = ttl_value(r.ttl)
+            if ttl < 0 || t < ttl {
+                ttl = t
+            }
+        }
+        for r in &tx.chain {
+            let t = ttl_value(r.ttl)
+            if t < ttl {
+                ttl = t
+            }
+        }
+        a.ttl = ttl
+        a.records = records
+        if tx.opts.use_cache {
+            let x = cache_put(cache, &a, now)
+        }
+        return finish(tx, a)
+    }
+    let neg_ttl = soa_negative_ttl(m)
+    if rc == 3 {
+        a.status = Status::NxDomain
+        a.ttl = neg_ttl
+        return negative(tx, cache, a, true, now)
+    }
+    let has_soa = neg_ttl > 0 || has_type(&m.authority, 6)
+    if tx.opts.chase && len(tx.chain) > before && !has_soa && tx.hops < 8 {
+        // The response stopped part-way along the chain: ask for the target.
+        tx.hops = tx.hops + 1
+        tx.qname = target
+        return begin_name(tx, cache, now)
+    }
+    a.status = Status::NoData
+    a.ttl = neg_ttl
+    return negative(tx, cache, a, true, now)
+}
+
+fn has_type(rs: &[Record], t: i32) -> bool {
+    for i in 0..len(rs) {
+        if rs[i].rtype == t {
+            return true
+        }
+    }
+    return false
+}
+
+// The socket address (struct sockaddr_in or sockaddr_in6, little-endian
+// host order for the family and scope) of the transaction's server.
+fn tx_sockaddr(tx: &Transaction, out: &mut bytes) -> i32 {
+    let a = &tx.config.servers[tx.server]
+    let port = tx.config.ports[tx.server]
+    if len(a) == 4 {
+        push(*out, 2)
+        push(*out, 0)
+        put_u16(out, port)
+        std::append_bytes(out, a)
+        for i in 0..8 {
+            push(*out, 0)
+        }
+        return 2
+    }
+    push(*out, 10)
+    push(*out, 0)
+    put_u16(out, port)
+    for i in 0..4 {
+        push(*out, 0)
+    }
+    std::append_bytes(out, a)
+    let scope = tx.config.scopes[tx.server]
+    push(*out, (scope & 255) as u8)
+    push(*out, ((scope >> 8) & 255) as u8)
+    push(*out, ((scope >> 16) & 255) as u8)
+    push(*out, ((scope >> 24) & 255) as u8)
+    return 10
+}
+
+// ---------------------------------------------------------------------------
+// The resolver on Basalt
+// ---------------------------------------------------------------------------
+
+/// What `next` hands back.
+///   - `Resolved(id)`: lookup `id` has finished: take its `Answer` with
+///     `take`;
+///   - `Other(event)`: a Basalt event that is not the resolver's (the
+///     program's own timers, streams, wakes);
+///   - `Done`: nothing is left to wait for.
+pub enum Step {
+    Resolved(i64),
+    Other(Event),
+    Done,
+}
+
+/// Counters since the resolver was made: lookups started, queries sent
+/// over UDP and TCP, timeouts, answers served from the cache, replies
+/// ignored as not matching their query.
+pub struct ResolverStats {
+    lookups: i64,
+    udp_queries: i64,
+    tcp_queries: i64,
+    timeouts: i64,
+    cache_hits: i64,
+    ignored: i64,
+}
+
+struct Slot {
+    id: i64,
+    live: bool,
+    done: bool,
+    tx: Transaction,
+    fd: i32,
+    watch: i64,
+    stream: i64,
+    timer: i64,
+}
+
+/// A stub resolver running lookups on a Basalt runtime. Its fields are
+/// public only because Cave has no private fields: use the functions.
+pub struct Resolver {
+    config: Config,
+    cache: Cache,
+    slots: [Slot],
+    free: [i32],
+    ready: [i64],
+    ready_at: i32,
+    serial: i64,
+    rotate_next: i32,
+    live: i32,
+    bufs: [bytes],
+    stats: ResolverStats,
+}
+
+// Lookup ids, which are also the Basalt tokens of the resolver's sockets
+// and timers, carry a tag bit so the resolver can tell its own events.
+fn id_tag() -> i64 {
+    return 4503599627370496
+}
+
+fn id_slot_bits() -> i64 {
+    return 16777216
+}
+
+/// Whether a Basalt token belongs to a resolver (a lookup id). Programs
+/// that share a runtime with a resolver must use tokens below 2^52.
+pub fn is_lookup_token(token: i64) -> bool {
+    return token >= id_tag() && token < id_tag() * 2
+}
+
+/// A resolver with this configuration and an empty cache of
+/// `config.cache_size` entries.
+pub fn new_resolver(config: Config) -> Resolver {
+    let cache = cache_new(config.cache_size, config.max_ttl, config.max_negative_ttl)
+    return Resolver { config: config, cache: cache, slots: seq_new(), free: seq_new(), ready: seq_new(), ready_at: 0, serial: 0, rotate_next: 0, live: 0, bufs: seq_new(), stats: ResolverStats { lookups: 0, udp_queries: 0, tcp_queries: 0, timeouts: 0, cache_hits: 0, ignored: 0 } }
+}
+
+/// The counters.
+pub fn resolver_stats(res: &Resolver) -> ResolverStats {
+    return res.stats
+}
+
+/// Lookups started and not yet taken or cancelled.
+pub fn pending(res: &Resolver) -> i32 {
+    return res.live
+}
+
+/// Drop every answer in the resolver's cache.
+pub fn resolver_cache_clear(res: &mut Resolver) {
+    cache_clear(&mut res.cache)
+}
+
+fn slot_of(res: &Resolver, token: i64) -> i32 {
+    if !is_lookup_token(token) {
+        return -1
+    }
+    let i = ((token - id_tag()) % id_slot_bits()) as i32
+    if i < 0 || i >= len(res.slots) {
+        return -1
+    }
+    if !res.slots[i].live || res.slots[i].id != token {
+        return -1
+    }
+    return i
+}
+
+/// Start looking up `name` (presentation text such as `www.example.com`)
+/// for records of type `qtype`, with the default options. Returns the
+/// lookup's id; `Step::Resolved(id)` comes from `next` when it is done
+/// (at once, through `next`, for a cached answer or a bad name).
+pub fn lookup(res: &mut Resolver, rt: &mut Runtime, name: &[u8], qtype: i32) -> i64 {
+    return lookup_with(res, rt, name, qtype, default_options())
+}
+
+/// `lookup` for a `str` name.
+pub fn lookup_str(res: &mut Resolver, rt: &mut Runtime, name: &str, qtype: i32) -> i64 {
+    let b = std::bytes_from_str(name)
+    return lookup_with(res, rt, &b, qtype, default_options())
+}
+
+/// `lookup` with explicit options.
+pub fn lookup_with(res: &mut Resolver, rt: &mut Runtime, name: &[u8], qtype: i32, opts: Options) -> i64 {
+    var i = -1
+    match pop(res.free) {
+        Some(k) => { i = k }
+        None => {
+            i = len(res.slots)
+            push(res.slots, Slot { id: 0, live: false, done: true, tx: transaction_empty(), fd: -1, watch: 0, stream: 0, timer: 0 })
+        }
+    }
+    res.serial = res.serial + 1
+    let id = id_tag() + (res.serial % 268435456) * id_slot_bits() + (i as i64)
+    var first = 0
+    let ns = len(res.config.servers)
+    if res.config.rotate && ns > 0 {
+        first = res.rotate_next % ns
+        res.rotate_next = (res.rotate_next + 1) % ns
+    }
+    let tx = transaction_new(&res.config, name, qtype, opts, first)
+    res.slots[i] = Slot { id: id, live: true, done: false, tx: tx, fd: -1, watch: 0, stream: 0, timer: 0 }
+    res.live = res.live + 1
+    res.stats.lookups = res.stats.lookups + 1
+    let hits = res.cache.hits
+    var empty: bytes = seq_new()
+    let act = step(res, i, 0, &empty, basalt::now())
+    if res.cache.hits > hits {
+        res.stats.cache_hits = res.stats.cache_hits + 1
+    }
+    apply(res, rt, i, act)
+    return id
+}
+
+// Run one transition of slot `i`'s transaction: 0 start, 1 reply, 2
+// timeout, 3 failure. The slot is moved out for the call so that the
+// transaction and the cache can be borrowed together.
+fn step(res: &mut Resolver, i: i32, kind: i32, data: &[u8], now: i64) -> Action {
+    let last = len(res.slots) - 1
+    if i != last {
+        swap(res.slots, i, last)
+    }
+    var act = Action::Wait
+    match pop(res.slots) {
+        Some(s) => {
+            var slot = s
+            let ignored = slot.tx.ignored
+            if kind == 0 {
+                act = tx_start(&mut slot.tx, &mut res.cache, now)
+            } else if kind == 1 {
+                act = tx_reply(&mut slot.tx, &mut res.cache, data, now)
+            } else if kind == 2 {
+                act = tx_timeout(&mut slot.tx, &mut res.cache, now)
+            } else {
+                act = tx_failed(&mut slot.tx, &mut res.cache, now)
+            }
+            res.stats.ignored = res.stats.ignored + ((slot.tx.ignored - ignored) as i64)
+            push(res.slots, slot)
+        }
+        None => { }
+    }
+    if i != last {
+        swap(res.slots, i, last)
+    }
+    return act
+}
+
+fn close_transport(res: &mut Resolver, rt: &mut Runtime, i: i32) {
+    let w = res.slots[i].watch
+    if w != 0 {
+        let x = basalt::unwatch(rt, w)
+        res.slots[i].watch = 0
+    }
+    let fd = res.slots[i].fd
+    if fd >= 0 {
+        let c = net::close(fd)
+        res.slots[i].fd = -1
+    }
+    let s = res.slots[i].stream
+    if s != 0 {
+        let a = basalt::stream_abort(rt, s)
+        res.slots[i].stream = 0
+    }
+}
+
+fn open_socket(res: &Resolver, i: i32, kind: i32) -> i32 {
+    var sa: bytes = seq_new()
+    var family = 0
+    {
+        let slot = &res.slots[i]
+        family = tx_sockaddr(&slot.tx, &mut sa)
+    }
+    // SOCK_NONBLOCK | SOCK_CLOEXEC
+    let fd = socket(family, kind | 2048 | 524288, 0)
+    if fd < 0 {
+        return -1
+    }
+    let r = jet_connect(fd, &sa)
+    if r != 0 && kind == 2 {
+        // A UDP connect does not wait; a failure is final.
+        let c = net::close(fd)
+        return -1
+    }
+    // A TCP connect is still in progress; a failure shows as the stream
+    // closing.
+    return fd
+}
+
+// Carry out an action for slot `i`, and whatever further actions failures
+// to open or send lead to.
+fn apply(res: &mut Resolver, rt: &mut Runtime, i: i32, first: Action) {
+    var act = first
+    var guard = 0
+    while guard < 1000 {
+        guard = guard + 1
+        match act {
+            Wait => {
+                let w = res.slots[i].watch
+                if w != 0 {
+                    let r = basalt::rearm(rt, w)
+                }
+                return
+            }
+            Finished => {
+                close_transport(res, rt, i)
+                let t = res.slots[i].timer
+                if t != 0 {
+                    let c = basalt::timer_cancel(rt, t)
+                    res.slots[i].timer = 0
+                }
+                res.slots[i].done = true
+                push(res.ready, res.slots[i].id)
+                return
+            }
+            Send => {
+                close_transport(res, rt, i)
+                let now = basalt::now()
+                var ok = false
+                let id = res.slots[i].id
+                var tcp = false
+                var deadline: i64 = 0
+                {
+                    let slot = &res.slots[i]
+                    tcp = slot.tx.tcp
+                    deadline = slot.tx.deadline
+                }
+                if tcp {
+                    ok = send_tcp(res, rt, i, id)
+                } else {
+                    ok = send_udp(res, rt, i, id)
+                }
+                if ok {
+                    var wait = deadline - now
+                    if wait < 1 {
+                        wait = 1
+                    }
+                    let t = res.slots[i].timer
+                    if t == 0 || !basalt::timer_reset(rt, t, wait) {
+                        res.slots[i].timer = basalt::sleep(rt, wait, id)
+                    }
+                    return
+                }
+                close_transport(res, rt, i)
+                var empty: bytes = seq_new()
+                act = step(res, i, 3, &empty, now)
+            }
+        }
+    }
+}
+
+fn send_udp(res: &mut Resolver, rt: &mut Runtime, i: i32, id: i64) -> bool {
+    let fd = open_socket(res, i, 2)
+    if fd < 0 {
+        return false
+    }
+    res.slots[i].fd = fd
+    var sent: i64 = -1
+    {
+        let slot = &res.slots[i]
+        let q = &slot.tx.query
+        sent = net::send_status(fd, q, 0, len(q))
+    }
+    if sent < 0 {
+        return false
+    }
+    res.stats.udp_queries = res.stats.udp_queries + 1
+    match basalt::watch_read(rt, fd, id) {
+        Ok(w) => {
+            res.slots[i].watch = w
+            return true
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn send_tcp(res: &mut Resolver, rt: &mut Runtime, i: i32, id: i64) -> bool {
+    let fd = open_socket(res, i, 1)
+    if fd < 0 {
+        return false
+    }
+    var stream: i64 = 0
+    match basalt::adopt(rt, fd, id) {
+        Ok(s) => { stream = s }
+        Err(e) => {
+            let c = net::close(fd)
+            return false
+        }
+    }
+    res.slots[i].stream = stream
+    var frame: bytes = seq_new()
+    {
+        let slot = &res.slots[i]
+        put_u16(&mut frame, len(slot.tx.query))
+        std::append_bytes(&mut frame, &slot.tx.query)
+    }
+    res.stats.tcp_queries = res.stats.tcp_queries + 1
+    return basalt::stream_write(rt, stream, &frame)
+}
+
+fn take_buffer(res: &mut Resolver) -> bytes {
+    match pop(res.bufs) {
+        Some(b) => { return b }
+        None => {
+            var b: bytes = seq_new()
+            for k in 0..65535 {
+                push(b, 0)
+            }
+            return b
+        }
+    }
+}
+
+// Datagrams arrived on slot `i`'s UDP socket.
+fn on_readable(res: &mut Resolver, rt: &mut Runtime, i: i32) {
+    var buf = take_buffer(res)
+    let fd = res.slots[i].fd
+    var act = Action::Wait
+    var more = true
+    while more {
+        let n = net::recv_status(fd, &mut buf)
+        if n > 0 {
+            act = step(res, i, 1, buf[0:n as i32], basalt::now())
+            if !action_is_wait(act) {
+                more = false
+            }
+        } else if n == 0 {
+            // An empty datagram: nothing to read in it.
+        } else if net::is_interrupted(n) {
+            // Try again.
+        } else if net::is_would_block(n) {
+            more = false
+        } else {
+            // ECONNREFUSED and the like: the server is not there.
+            var empty: bytes = seq_new()
+            act = step(res, i, 3, &empty, basalt::now())
+            more = false
+        }
+    }
+    push(res.bufs, buf)
+    apply(res, rt, i, act)
+}
+
+// Bytes arrived on slot `i`'s TCP stream: take whole length-prefixed
+// messages.
+fn on_data(res: &mut Resolver, rt: &mut Runtime, i: i32) {
+    let s = res.slots[i].stream
+    while true {
+        if basalt::stream_buffered(rt, s) < 2 {
+            return
+        }
+        let size = basalt::stream_peek_byte(rt, s, 0) * 256 + basalt::stream_peek_byte(rt, s, 1)
+        if basalt::stream_buffered(rt, s) < 2 + size {
+            return
+        }
+        let d = basalt::stream_discard(rt, s, 2)
+        var msg: bytes = seq_new()
+        let got = basalt::stream_take_n(rt, s, size, &mut msg)
+        let act = step(res, i, 1, &msg, basalt::now())
+        if !action_is_wait(act) {
+            apply(res, rt, i, act)
+            return
+        }
+    }
+}
+
+/// Wait for the next thing to report: a finished lookup, or another event
+/// of the runtime. Use it in place of `basalt::next`.
+pub fn next(res: &mut Resolver, rt: &mut Runtime) -> Step {
+    return drive(res, rt, -1)
+}
+
+/// `next`, waiting at most `max_wait_ms`; `Other(Quiet)` if nothing
+/// happened.
+pub fn poll(res: &mut Resolver, rt: &mut Runtime, max_wait_ms: i64) -> Step {
+    return drive(res, rt, max_wait_ms)
+}
+
+fn drive(res: &mut Resolver, rt: &mut Runtime, wait_ms: i64) -> Step {
+    while true {
+        if res.ready_at < len(res.ready) {
+            let id = res.ready[res.ready_at]
+            res.ready_at = res.ready_at + 1
+            if res.ready_at == len(res.ready) {
+                res.ready = seq_new()
+                res.ready_at = 0
+            }
+            if slot_of(res, id) >= 0 {
+                return Step::Resolved(id)
+            }
+            continue
+        }
+        var ev = Event::Quiet
+        if wait_ms < 0 {
+            ev = basalt::next(rt)
+        } else {
+            ev = basalt::poll(rt, wait_ms)
+        }
+        match ev {
+            Readable(w, token) => {
+                if !is_lookup_token(token) {
+                    return Step::Other(ev)
+                }
+                let i = slot_of(res, token)
+                if i >= 0 && res.slots[i].watch == w && !res.slots[i].done {
+                    on_readable(res, rt, i)
+                }
+            }
+            Timer(t, token) => {
+                if !is_lookup_token(token) {
+                    return Step::Other(ev)
+                }
+                let i = slot_of(res, token)
+                if i >= 0 && res.slots[i].timer == t && !res.slots[i].done {
+                    res.slots[i].timer = 0
+                    res.stats.timeouts = res.stats.timeouts + 1
+                    var empty: bytes = seq_new()
+                    let act = step(res, i, 2, &empty, basalt::now())
+                    apply(res, rt, i, act)
+                }
+            }
+            Data(s, token) => {
+                if !is_lookup_token(token) {
+                    return Step::Other(ev)
+                }
+                let i = slot_of(res, token)
+                if i >= 0 && res.slots[i].stream == s && !res.slots[i].done {
+                    on_data(res, rt, i)
+                }
+            }
+            Eof(s, token) => {
+                if !is_lookup_token(token) {
+                    return Step::Other(ev)
+                }
+                let i = slot_of(res, token)
+                if i >= 0 && res.slots[i].stream == s && !res.slots[i].done {
+                    on_data(res, rt, i)
+                    if res.slots[i].stream == s && !res.slots[i].done {
+                        close_transport(res, rt, i)
+                        var empty: bytes = seq_new()
+                        let act = step(res, i, 3, &empty, basalt::now())
+                        apply(res, rt, i, act)
+                    }
+                }
+            }
+            Closed(s, token, reason) => {
+                if !is_lookup_token(token) {
+                    return Step::Other(ev)
+                }
+                let i = slot_of(res, token)
+                if i >= 0 && res.slots[i].stream == s && !res.slots[i].done {
+                    res.slots[i].stream = 0
+                    var empty: bytes = seq_new()
+                    let act = step(res, i, 3, &empty, basalt::now())
+                    apply(res, rt, i, act)
+                }
+            }
+            Drained(s, token) => {
+                if !is_lookup_token(token) {
+                    return Step::Other(ev)
+                }
+            }
+            Done => {
+                if res.ready_at >= len(res.ready) {
+                    return Step::Done
+                }
+            }
+            _ => { return Step::Other(ev) }
+        }
+    }
+    return Step::Done
+}
+
+/// The outcome of a finished lookup, once; `None` for an id that is not
+/// finished, was already taken or was never issued. Taking it frees the
+/// lookup's slot.
+pub fn take(res: &mut Resolver, id: i64) -> Option<Answer> {
+    let i = slot_of(res, id)
+    if i < 0 || !res.slots[i].done {
+        return Option::None
+    }
+    var out: Option<Answer> = Option::None
+    {
+        let slot = &mut res.slots[i]
+        out = tx_take(&mut slot.tx)
+    }
+    release(res, i)
+    return out
+}
+
+fn release(res: &mut Resolver, i: i32) {
+    res.slots[i] = Slot { id: 0, live: false, done: true, tx: transaction_empty(), fd: -1, watch: 0, stream: 0, timer: 0 }
+    push(res.free, i)
+    res.live = res.live - 1
+}
+
+/// Abandon a lookup: its sockets and timer are closed and no `Resolved`
+/// step will come for it. Returns false for an id that is not live.
+pub fn cancel(res: &mut Resolver, rt: &mut Runtime, id: i64) -> bool {
+    let i = slot_of(res, id)
+    if i < 0 {
+        return false
+    }
+    close_transport(res, rt, i)
+    let t = res.slots[i].timer
+    if t != 0 {
+        let c = basalt::timer_cancel(rt, t)
+    }
+    release(res, i)
+    return true
+}
+
+/// Cancel every lookup (before `basalt::shutdown`, or to stop early).
+pub fn cancel_all(res: &mut Resolver, rt: &mut Runtime) {
+    for i in 0..len(res.slots) {
+        if res.slots[i].live {
+            let id = res.slots[i].id
+            let c = cancel(res, rt, id)
+        }
+    }
+}

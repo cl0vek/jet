@@ -1,0 +1,179 @@
+// jdig — a small dig. Usage:
+//
+//     jdig [@SERVER] [-p PORT] [+tcp] [+norec] [+noedns] NAME [TYPE]
+//     jdig [@SERVER] -x ADDRESS
+//
+// Asks for NAME exactly as given (no search list, no CNAME chasing, no
+// cache) and prints the whole response in dig's layout. Without @SERVER
+// the servers come from /etc/resolv.conf. Exit status: 0 for any response,
+// 9 when no server answered, 1 for bad arguments.
+
+use std::Option
+use std::Result
+use basalt::Runtime
+use jet::Config
+use jet::Resolver
+
+fn arg(i: i32) -> bytes {
+    var out: bytes = seq_new()
+    let ok = args::get(i, &mut out)
+    return out
+}
+
+fn fail(text: &str) -> i32 {
+    let w = fs::write_str(2, text)
+    return 1
+}
+
+fn run(rt: &mut Runtime) -> i32 {
+    var name: bytes = seq_new()
+    var have_name = false
+    var qtype = jet::type_a()
+    var server: bytes = seq_new()
+    var port = 53
+    var tcp = false
+    var recurse = true
+    var edns = true
+    var reverse = false
+    var i = 1
+    while i < args::count() {
+        let a = arg(i)
+        if len(a) > 1 && a[0] == '@' {
+            server = seq_new()
+            std::append_byte_slice(&mut server, a[1:len(a)])
+        } else if std::bytes_eq_str(&a, "-p") && i + 1 < args::count() {
+            i = i + 1
+            let p = arg(i)
+            match std::parse_nonnegative_i64(&p) {
+                Some(v) => {
+                    if v < 1 || v > 65535 {
+                        return fail("jdig: bad port\n")
+                    }
+                    port = v as i32
+                }
+                None => { return fail("jdig: bad port\n") }
+            }
+        } else if std::bytes_eq_str(&a, "-x") && i + 1 < args::count() {
+            i = i + 1
+            let t = arg(i)
+            match jet::ip_parse(&t) {
+                Some(addr) => {
+                    let rn = jet::reverse_name(&addr)
+                    name = seq_new()
+                    jet::name_text(&rn, &mut name)
+                    have_name = true
+                    qtype = jet::type_ptr()
+                    reverse = true
+                }
+                None => { return fail("jdig: bad address\n") }
+            }
+        } else if std::bytes_eq_str(&a, "+tcp") {
+            tcp = true
+        } else if std::bytes_eq_str(&a, "+norec") {
+            recurse = false
+        } else if std::bytes_eq_str(&a, "+noedns") {
+            edns = false
+        } else if !have_name {
+            name = a
+            have_name = true
+        } else {
+            let t = jet::type_parse(&a)
+            if t < 0 || reverse {
+                return fail("jdig: unknown type\n")
+            }
+            qtype = t
+        }
+        i = i + 1
+    }
+    if !have_name {
+        return fail("usage: jdig [@SERVER] [-p PORT] [+tcp] [+norec] [+noedns] NAME [TYPE] | -x ADDRESS\n")
+    }
+
+    var config = jet::system_config()
+    if len(server) > 0 {
+        config = jet::default_config()
+        if !jet::config_add_server(&mut config, &server, port) {
+            return fail("jdig: the server must be an IP address\n")
+        }
+    } else if port != 53 {
+        for k in 0..len(config.ports) {
+            config.ports[k] = port
+        }
+    }
+    config.tcp_only = tcp
+    config.recurse = recurse
+    if !edns {
+        config.udp_size = 0
+    }
+    config.attempts = 1
+    config.timeout_ms = 3000
+    var res = jet::new_resolver(config)
+
+    let started = basalt::now()
+    let id = jet::lookup_with(&mut res, rt, &name, qtype, jet::exact_options())
+    while true {
+        match jet::next(&mut res, rt) {
+            Resolved(done) => {
+                if done == id {
+                    break
+                }
+            }
+            Done => { break }
+            _ => { }
+        }
+    }
+    let elapsed = basalt::now() - started
+    match jet::take(&mut res, id) {
+        Some(ans) => {
+            if len(ans.response) == 0 {
+                var msg: bytes = seq_new()
+                std::append_str(&mut msg, ";; no answer: ")
+                std::append_str(&mut msg, &jet::status_text(ans.status))
+                push(msg, '\n')
+                let w = fs::write_all(1, &msg)
+                return 9
+            }
+            var out: bytes = seq_new()
+            match jet::decode(&ans.response) {
+                Ok(m) => { jet::message_text(&m, &mut out) }
+                Err(e) => {
+                    std::append_str(&mut out, ";; malformed response: ")
+                    std::append_str(&mut out, &jet::error_text(e))
+                    push(out, '\n')
+                }
+            }
+            std::append_str(&mut out, "\n;; Query time: ")
+            std::append_i64_decimal(&mut out, elapsed)
+            std::append_str(&mut out, " msec\n;; SERVER: ")
+            let k = ans.server
+            if k >= 0 {
+                jet::ip_text(&res.config.servers[k], &mut out)
+                push(out, '#')
+                std::append_i64_decimal(&mut out, res.config.ports[k] as i64)
+            }
+            if ans.tcp {
+                std::append_str(&mut out, " (TCP)")
+            } else {
+                std::append_str(&mut out, " (UDP)")
+            }
+            std::append_str(&mut out, "\n;; MSG SIZE  rcvd: ")
+            std::append_i64_decimal(&mut out, len(ans.response) as i64)
+            push(out, '\n')
+            let w = fs::write_all(1, &out)
+            return 0
+        }
+        None => { return 9 }
+    }
+}
+
+fn main() -> i32 {
+    match basalt::new_runtime() {
+        Ok(r) => {
+            var rt = r
+            let code = run(&mut rt)
+            basalt::shutdown(&mut rt)
+            return code
+        }
+        Err(e) => { return 1 }
+    }
+}

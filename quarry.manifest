@@ -1,0 +1,14 @@
+name:jet
+version:0.1.0
+description:DNS for Cave: a sans-I/O message codec (RFC 1035 and successors, typed records, dig-style text), resolv.conf and hosts parsers, a resolver state machine with search, retries, TCP fallback, CNAME chasing and a TTL cache, and an asynchronous stub resolver on Basalt.
+license:MIT OR Apache-2.0
+category:networking
+keyword:dns
+keyword:resolver
+keyword:async
+keyword:udp
+keyword:resolv-conf
+keyword:hosts
+keyword:dig
+keyword:codec
+dep:basalt=../basalt/src

@@ -1,0 +1,3409 @@
+// Tests for Jet. Run from the package directory:
+//
+//     cave test tests/jet_test.cave --dep jet=src --dep basalt=../basalt/src
+//
+// Each test runs in its own process. Most work on bytes alone: names,
+// the message codec, the presentation format, addresses, resolv.conf and
+// hosts files, the cache and the resolver state machine, driven with
+// hand-made replies and a clock that the test moves. The last group runs
+// the resolver on a Basalt runtime against a DNS-over-TCP server in the
+// same runtime, over loopback.
+
+use std::Option
+use std::Result
+use basalt::Runtime
+use basalt::Event
+use jet::Message
+use jet::Record
+use jet::Question
+use jet::Config
+use jet::Cache
+use jet::Answer
+use jet::Transaction
+use jet::Action
+use jet::Status
+use jet::Resolver
+use jet::Options
+use jet::Soa
+use jet::SvcParam
+use jet::Hosts
+use jet::Edns
+use jet::EdnsOption
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn b(s: &str) -> bytes {
+    return std::bytes_from_str(s)
+}
+
+fn same(got: &bytes, want: &str) -> bool {
+    if !std::bytes_eq_str(got, want) {
+        var msg: bytes = seq_new()
+        std::append_str(&mut msg, "got:  [")
+        std::append_bytes(&mut msg, got)
+        std::append_str(&mut msg, "]\nwant: [")
+        std::append_str(&mut msg, want)
+        std::append_str(&mut msg, "]\n")
+        print(&msg)
+        return false
+    }
+    return true
+}
+
+fn hexv(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0') as i32 }
+    if c >= 'a' && c <= 'f' { return (c - 'a') as i32 + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A') as i32 + 10 }
+    return -1
+}
+
+fn hex(s: &str) -> bytes {
+    let t = b(s)
+    var out: bytes = seq_new()
+    var i = 0
+    while i + 1 < len(t) {
+        if t[i] == ' ' {
+            i = i + 1
+            continue
+        }
+        push(out, (hexv(t[i]) * 16 + hexv(t[i + 1])) as u8)
+        i = i + 2
+    }
+    return out
+}
+
+fn to_hex(d: &bytes) -> bytes {
+    let digits = "0123456789abcdef"
+    var out: bytes = seq_new()
+    for c in d {
+        push(out, digits[(c >> 4) as i32])
+        push(out, digits[(c & 15) as i32])
+    }
+    return out
+}
+
+// A name from text; the root on a parse error (tests check that separately).
+fn nm(s: &str) -> bytes {
+    match jet::name_parse_str(s) {
+        Ok(n) => { return n }
+        Err(e) => { return jet::name_root() }
+    }
+}
+
+fn name_round(s: &str) -> bytes {
+    var out: bytes = seq_new()
+    match jet::name_parse_str(s) {
+        Ok(n) => { jet::name_text(&n, &mut out) }
+        Err(e) => {
+            std::append_str(&mut out, "ERR ")
+            std::append_str(&mut out, &jet::error_text(e))
+        }
+    }
+    return out
+}
+
+fn name_err(s: &str) -> bytes {
+    var out: bytes = seq_new()
+    match jet::name_parse_str(s) {
+        Ok(n) => { std::append_str(&mut out, "ok") }
+        Err(e) => { std::append_str(&mut out, &jet::error_text(e)) }
+    }
+    return out
+}
+
+fn rr(name: &str, rtype: i32, ttl: i64, rdata: &bytes) -> Record {
+    let n = nm(name)
+    return jet::record_new(&n, rtype, 1, ttl, rdata)
+}
+
+fn a_rr(name: &str, ttl: i64, addr: &str) -> Record {
+    var d: bytes = seq_new()
+    match jet::ip_parse_str(addr) {
+        Some(a) => { d = a }
+        None => { }
+    }
+    return rr(name, 1, ttl, &d)
+}
+
+fn cname_rr(name: &str, ttl: i64, target: &str) -> Record {
+    let t = nm(target)
+    return rr(name, 5, ttl, &t)
+}
+
+fn soa_rr(name: &str, ttl: i64, minimum: i64) -> Record {
+    let s = Soa { mname: nm("ns1.example.com"), rname: nm("hostmaster.example.com"), serial: 1, refresh: 7200, retry: 3600, expire: 1209600, minimum: minimum }
+    let d = jet::rdata_soa(&s)
+    return rr(name, 6, ttl, &d)
+}
+
+// Decode `wire` and print it as dig would; the error text if it fails.
+fn wire_text(w: &bytes) -> bytes {
+    var out: bytes = seq_new()
+    match jet::decode(w) {
+        Ok(m) => { jet::message_text(&m, &mut out) }
+        Err(e) => {
+            std::append_str(&mut out, "ERR ")
+            std::append_str(&mut out, &jet::error_text(e))
+        }
+    }
+    return out
+}
+
+fn decode_err(w: &bytes) -> bytes {
+    var out: bytes = seq_new()
+    match jet::decode(w) {
+        Ok(m) => { std::append_str(&mut out, "ok") }
+        Err(e) => { std::append_str(&mut out, &jet::error_text(e)) }
+    }
+    return out
+}
+
+// The text of a record's RDATA.
+fn rd_text(rtype: i32, d: &bytes) -> bytes {
+    var out: bytes = seq_new()
+    jet::rdata_text(rtype, 1, d, &mut out)
+    return out
+}
+
+fn rec_text(r: &Record) -> bytes {
+    var out: bytes = seq_new()
+    jet::record_text(r, &mut out)
+    return out
+}
+
+fn ip_round(s: &str) -> bytes {
+    var out: bytes = seq_new()
+    match jet::ip_parse_str(s) {
+        Some(a) => { jet::ip_text(&a, &mut out) }
+        None => { std::append_str(&mut out, "BAD") }
+    }
+    return out
+}
+
+fn encode_hex(m: &Message) -> bytes {
+    match jet::encode(m) {
+        Ok(w) => { return to_hex(&w) }
+        Err(e) => {
+            var out: bytes = seq_new()
+            std::append_str(&mut out, "ERR ")
+            std::append_str(&mut out, &jet::error_text(e))
+            return out
+        }
+    }
+}
+
+// The response with all sections that dnspython built (see the README's
+// cross-check section): www CNAME web, web A, an SOA and an MX.
+fn sample_hex() -> str {
+    return "12348100000100020001000103777777076578616d706c6503636f6d0000010001c00c000500010000012c000603776562c010c02d000100010000003c0004c0000201c0100006000100000e100027036e7331c0100a686f73746d6173746572c0100000000100000002000000030000000400000005c010000f000100000e100009000a046d61696cc010"
+}
+
+fn sample_edns_hex() -> str {
+    return "12348100000100020001000203777777076578616d706c6503636f6d0000010001c00c000500010000012c000603776562c010c02d000100010000003c0004c0000201c0100006000100000e100027036e7331c0100a686f73746d6173746572c0100000000100000002000000030000000400000005c010000f000100000e100009000a046d61696cc01000002904d000008000000c000a00080102030405060708"
+}
+
+// ---------------------------------------------------------------------------
+// Names
+// ---------------------------------------------------------------------------
+
+fn test_name_simple() -> bool {
+    return same(&name_round("www.example.com"), "www.example.com.")
+}
+
+fn test_name_trailing_dot() -> bool {
+    return same(&name_round("www.example.com."), "www.example.com.")
+}
+
+fn test_name_root() -> bool {
+    let r = jet::name_root()
+    return same(&name_round("."), ".") && len(r) == 1 && r[0] == 0
+}
+
+fn test_name_wire_form() -> bool {
+    let n = nm("ab.c")
+    return same(&to_hex(&n), "026162016300")
+}
+
+fn test_name_case_kept() -> bool {
+    return same(&name_round("WwW.ExAmple.COM"), "WwW.ExAmple.COM.")
+}
+
+fn test_name_escaped_dot() -> bool {
+    let n = nm("a\\.b.c")
+    return same(&to_hex(&n), "03612e62016300") && same(&name_round("a\\.b.c"), "a\\.b.c.")
+}
+
+fn test_name_decimal_escape() -> bool {
+    let n = nm("a\\032b.c")
+    return same(&to_hex(&n), "03612062016300") && same(&name_round("a\\032b.c"), "a\\032b.c.")
+}
+
+fn test_name_escape_specials_out() -> bool {
+    var d: bytes = seq_new()
+    push(d, 8)
+    let specials = b("\"();@$\\")
+    for c in specials {
+        push(d, c)
+    }
+    push(d, '.')
+    push(d, 0)
+    var out: bytes = seq_new()
+    jet::name_text(&d, &mut out)
+    return same(&out, "\\\"\\(\\)\\;\\@\\$\\\\\\..")
+}
+
+fn test_name_nonprintable_out() -> bool {
+    var d: bytes = seq_new()
+    push(d, 3)
+    push(d, 0)
+    push(d, 127)
+    push(d, 200)
+    push(d, 0)
+    var out: bytes = seq_new()
+    jet::name_text(&d, &mut out)
+    return same(&out, "\\000\\127\\200.")
+}
+
+fn test_name_escape_plain_char() -> bool {
+    return same(&name_round("\\a\\b.c"), "ab.c.")
+}
+
+fn test_name_empty_is_error() -> bool {
+    return same(&name_err(""), "empty label")
+}
+
+fn test_name_double_dot_error() -> bool {
+    return same(&name_err("a..b"), "empty label")
+}
+
+fn test_name_leading_dot_error() -> bool {
+    return same(&name_err(".a"), "empty label")
+}
+
+fn test_name_two_dots_end_error() -> bool {
+    return same(&name_err("a.."), "empty label")
+}
+
+fn test_name_label_63_ok() -> bool {
+    var t: bytes = seq_new()
+    for i in 0..63 {
+        push(t, 'a')
+    }
+    match jet::name_parse(&t) {
+        Ok(n) => { return len(n) == 65 }
+        Err(e) => { return false }
+    }
+}
+
+fn test_name_label_64_error() -> bool {
+    var t: bytes = seq_new()
+    for i in 0..64 {
+        push(t, 'a')
+    }
+    match jet::name_parse(&t) {
+        Ok(n) => { return false }
+        Err(e) => { return same(&b(&jet::error_text(e)), "label longer than 63 bytes") }
+    }
+}
+
+// 127 one-letter labels: 254 bytes plus the root is 255, the maximum.
+fn test_name_255_ok() -> bool {
+    var t: bytes = seq_new()
+    for i in 0..127 {
+        std::append_str(&mut t, "a.")
+    }
+    match jet::name_parse(&t) {
+        Ok(n) => { return len(n) == 255 }
+        Err(e) => { return false }
+    }
+}
+
+fn test_name_256_error() -> bool {
+    var t: bytes = seq_new()
+    for i in 0..127 {
+        std::append_str(&mut t, "a.")
+    }
+    std::append_str(&mut t, "b")
+    match jet::name_parse(&t) {
+        Ok(n) => { return false }
+        Err(e) => { return same(&b(&jet::error_text(e)), "name longer than 255 bytes") }
+    }
+}
+
+fn test_name_bad_escapes() -> bool {
+    return same(&name_err("a\\"), "bad escape") && same(&name_err("a\\25"), "bad escape") && same(&name_err("a\\256"), "bad escape") && same(&name_err("a\\2x5"), "bad escape")
+}
+
+fn test_name_escape_255_ok() -> bool {
+    let n = nm("\\255")
+    return len(n) == 3 && n[1] == 255
+}
+
+fn test_name_eq_ignores_case() -> bool {
+    let a = nm("WWW.Example.com")
+    let c = nm("www.example.COM")
+    let d = nm("www.example.org")
+    return jet::name_eq(&a, &c) && !jet::name_eq(&a, &d)
+}
+
+fn test_name_lower() -> bool {
+    let a = nm("WWW.Ex-AMPLE.com")
+    let l = jet::name_lower(&a)
+    var out: bytes = seq_new()
+    jet::name_text(&l, &mut out)
+    return same(&out, "www.ex-ample.com.")
+}
+
+fn test_name_label_count() -> bool {
+    let a = nm("a.b.c")
+    let r = jet::name_root()
+    return jet::name_label_count(&a) == 3 && jet::name_label_count(&r) == 0
+}
+
+fn test_name_subdomain() -> bool {
+    let a = nm("www.Example.com")
+    let p = nm("example.COM")
+    let q = nm("ample.com")
+    let r = jet::name_root()
+    return jet::name_is_subdomain(&a, &p) && jet::name_is_subdomain(&p, &p) && !jet::name_is_subdomain(&a, &q) && jet::name_is_subdomain(&a, &r) && !jet::name_is_subdomain(&p, &a)
+}
+
+fn test_name_concat() -> bool {
+    let a = nm("www")
+    let o = nm("example.com")
+    match jet::name_concat(&a, &o) {
+        Ok(n) => {
+            var out: bytes = seq_new()
+            jet::name_text(&n, &mut out)
+            return same(&out, "www.example.com.")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_name_concat_too_long() -> bool {
+    var t: bytes = seq_new()
+    for i in 0..100 {
+        std::append_str(&mut t, "a.")
+    }
+    var a = jet::name_root()
+    match jet::name_parse(&t) {
+        Ok(n) => { a = n }
+        Err(e) => { return false }
+    }
+    match jet::name_concat(&a, &a) {
+        Ok(n) => { return false }
+        Err(e) => { return same(&b(&jet::error_text(e)), "name longer than 255 bytes") }
+    }
+}
+
+fn test_name_text_malformed_no_trap() -> bool {
+    var d: bytes = seq_new()
+    push(d, 5)
+    push(d, 'a')
+    var out: bytes = seq_new()
+    jet::name_text(&d, &mut out)
+    var e: bytes = seq_new()
+    var out2: bytes = seq_new()
+    jet::name_text(&e, &mut out2)
+    return same(&out, "?") && same(&out2, "?")
+}
+
+// ---------------------------------------------------------------------------
+// Decoding
+// ---------------------------------------------------------------------------
+
+fn test_decode_sample() -> bool {
+    let w = hex(&sample_hex())
+    let t = wire_text(&w)
+    let want = ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 4660\n;; flags: qr rd; QUERY: 1, ANSWER: 2, AUTHORITY: 1, ADDITIONAL: 1\n\n;; QUESTION SECTION:\n;www.example.com.\t\tIN\tA\n\n;; ANSWER SECTION:\nwww.example.com.\t300\tIN\tCNAME\tweb.example.com.\nweb.example.com.\t60\tIN\tA\t192.0.2.1\n\n;; AUTHORITY SECTION:\nexample.com.\t3600\tIN\tSOA\tns1.example.com. hostmaster.example.com. 1 2 3 4 5\n\n;; ADDITIONAL SECTION:\nexample.com.\t3600\tIN\tMX\t10 mail.example.com.\n"
+    return same(&t, &want)
+}
+
+fn test_decode_edns() -> bool {
+    let w = hex(&sample_edns_hex())
+    match jet::decode(&w) {
+        Ok(m) => {
+            let e = &m.edns
+            return e.present && e.udp_size == 1232 && e.version == 0 && jet::edns_do(e) && len(e.options) == 1 && e.options[0].code == 10 && len(m.additional) == 1
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_decode_edns_text() -> bool {
+    let w = hex(&sample_edns_hex())
+    let t = wire_text(&w)
+    return std::bytes_find_str(&t, "; EDNS: version: 0, flags: do; udp: 1232\n; OPT=10: 0102030405060708\n", 0) >= 0 && std::bytes_find_str(&t, "ADDITIONAL: 2", 0) >= 0
+}
+
+fn test_decode_header_flags() -> bool {
+    let w = hex("abcd 87b6 0000 0000 0000 0000")
+    match jet::decode(&w) {
+        Ok(m) => {
+            let h = &m.header
+            return h.id == 43981 && h.qr && h.opcode == 0 && h.aa && h.tc && h.rd && h.ra && !h.z && h.ad && h.cd && h.rcode == 6
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_decode_opcode() -> bool {
+    let w = hex("0001 2800 0000 0000 0000 0000")
+    match jet::decode(&w) {
+        Ok(m) => { return m.header.opcode == 5 && !m.header.qr }
+        Err(e) => { return false }
+    }
+}
+
+fn test_decode_extended_rcode() -> bool {
+    // Header rcode 0, OPT extended rcode 1: BADVERS (16).
+    let w = hex("0001 8000 0000 0000 0000 0001 00 0029 1000 01000000 0000")
+    match jet::decode(&w) {
+        Ok(m) => { return m.header.rcode == 16 && jet::rcode(&m) == 16 }
+        Err(e) => { return false }
+    }
+}
+
+fn test_decode_short_header() -> bool {
+    let w = hex("0001 8000 0000 0000 0000 00")
+    return same(&decode_err(&w), "message too short")
+}
+
+fn test_decode_empty() -> bool {
+    var w: bytes = seq_new()
+    return same(&decode_err(&w), "message too short")
+}
+
+fn test_decode_counts_beyond_data() -> bool {
+    let w = hex("0001 8000 0001 0000 0000 0000")
+    return same(&decode_err(&w), "message too short")
+}
+
+fn test_decode_trailing_data() -> bool {
+    let w = hex("0001 8000 0000 0000 0000 0000 00")
+    return same(&decode_err(&w), "trailing data after message")
+}
+
+fn test_decode_every_prefix_fails_cleanly() -> bool {
+    let w = hex(&sample_hex())
+    for n in 0..len(w) {
+        var p: bytes = seq_new()
+        std::append_byte_slice(&mut p, w[0:n])
+        match jet::decode(&p) {
+            Ok(m) => {
+                print(n)
+                return false
+            }
+            Err(e) => { }
+        }
+    }
+    return true
+}
+
+fn test_decode_pointer_forward_rejected() -> bool {
+    // The question name points to offset 12, its own start.
+    let w = hex("0001 8000 0001 0000 0000 0000 c00c 0001 0001")
+    return same(&decode_err(&w), "bad compression pointer")
+}
+
+fn test_decode_pointer_ahead_rejected() -> bool {
+    // A pointer to after itself.
+    let w = hex("0001 8000 0001 0000 0000 0000 c012 0001 0001 0100")
+    return same(&decode_err(&w), "bad compression pointer")
+}
+
+fn test_decode_pointer_loop_rejected() -> bool {
+    // Answer owner points at the question name, which points back to the
+    // answer owner: the second pointer is not smaller than the first.
+    let w = hex("0001 8000 0001 0001 0000 0000 01 61 c013 0001 0001 c00c 0001 0001 00000000 0000")
+    return same(&decode_err(&w), "bad compression pointer")
+}
+
+fn test_decode_pointer_chain_ok() -> bool {
+    // Question a.b.; answer owner c + pointer to the question; its RDATA
+    // points at the answer owner.
+    let w = hex("0001 8000 0001 0001 0000 0000 0161 0162 00 0001 0001 0163 c00c 0005 0001 00000005 0002 c015")
+    let t = wire_text(&w)
+    return std::bytes_find_str(&t, "c.a.b.\t5\tIN\tCNAME\tc.a.b.\n", 0) >= 0
+}
+
+fn test_decode_label_type_40() -> bool {
+    let w = hex("0001 8000 0001 0000 0000 0000 41 0001 0001")
+    return same(&decode_err(&w), "bad label type")
+}
+
+fn test_decode_label_type_80() -> bool {
+    let w = hex("0001 8000 0001 0000 0000 0000 80 0001 0001")
+    return same(&decode_err(&w), "bad label type")
+}
+
+fn test_decode_name_too_long_via_pointers() -> bool {
+    // A 200-byte name in the question; the answer owner adds 60 bytes
+    // in front of a pointer to it.
+    var w = hex("0001 8000 0001 0001 0000 0000")
+    for i in 0..4 {
+        push(w, 49)
+        for k in 0..49 {
+            push(w, 'x')
+        }
+    }
+    push(w, 0)
+    std::append_bytes(&mut w, &hex("0001 0001"))
+    push(w, 59)
+    for k in 0..59 {
+        push(w, 'y')
+    }
+    std::append_bytes(&mut w, &hex("c00c 0001 0001 00000000 0004 01020304"))
+    return same(&decode_err(&w), "name longer than 255 bytes")
+}
+
+fn test_decode_pointer_truncated() -> bool {
+    let w = hex("0001 8000 0001 0000 0000 0000 c0")
+    return same(&decode_err(&w), "message too short")
+}
+
+fn test_decode_rdata_past_end() -> bool {
+    let w = hex("0001 8000 0000 0001 0000 0000 00 0001 0001 00000000 0005 01020304")
+    return same(&decode_err(&w), "message too short")
+}
+
+fn test_decode_a_wrong_length() -> bool {
+    let w = hex("0001 8000 0000 0001 0000 0000 00 0001 0001 00000000 0003 010203")
+    return same(&decode_err(&w), "malformed rdata")
+}
+
+fn test_decode_aaaa_wrong_length() -> bool {
+    let w = hex("0001 8000 0000 0001 0000 0000 00 001c 0001 00000000 0004 01020304")
+    return same(&decode_err(&w), "malformed rdata")
+}
+
+fn test_decode_a_other_class_is_raw() -> bool {
+    // Type A in class CH is not an address: any length is accepted.
+    let w = hex("0001 8000 0000 0001 0000 0000 00 0001 0003 00000000 0003 010203")
+    let t = wire_text(&w)
+    return std::bytes_find_str(&t, ".\t0\tCH\tA\t\\# 3 010203\n", 0) >= 0
+}
+
+fn test_decode_cname_extra_bytes() -> bool {
+    let w = hex("0001 8000 0000 0001 0000 0000 00 0005 0001 00000000 0003 00 0102")
+    return same(&decode_err(&w), "malformed rdata")
+}
+
+fn test_decode_cname_name_beyond_rdata() -> bool {
+    // RDATA of 2 bytes, but the name inside runs on past it.
+    let w = hex("0001 8000 0000 0001 0000 0000 00 0005 0001 00000000 0002 0361 6263 00")
+    return same(&decode_err(&w), "malformed rdata")
+}
+
+fn test_decode_empty_cname_rdata() -> bool {
+    let w = hex("0001 8000 0000 0001 0000 0000 00 0005 0001 00000000 0000")
+    return same(&decode_err(&w), "malformed rdata")
+}
+
+fn test_decode_mx_short() -> bool {
+    let w = hex("0001 8000 0000 0001 0000 0000 00 000f 0001 00000000 0002 000a")
+    return same(&decode_err(&w), "malformed rdata")
+}
+
+fn test_decode_soa_short() -> bool {
+    let w = hex("0001 8000 0000 0001 0000 0000 00 0006 0001 00000000 0006 00 00 00000001")
+    return same(&decode_err(&w), "malformed rdata")
+}
+
+fn test_decode_txt_empty_rdata() -> bool {
+    let w = hex("0001 8000 0000 0001 0000 0000 00 0010 0001 00000000 0000")
+    return same(&decode_err(&w), "malformed rdata")
+}
+
+fn test_decode_txt_overrun() -> bool {
+    let w = hex("0001 8000 0000 0001 0000 0000 00 0010 0001 00000000 0003 05 6162")
+    return same(&decode_err(&w), "malformed rdata")
+}
+
+fn test_decode_txt_empty_string_ok() -> bool {
+    let w = hex("0001 8000 0000 0001 0000 0000 00 0010 0001 00000000 0001 00")
+    let t = wire_text(&w)
+    return std::bytes_find_str(&t, "TXT\t\"\"\n", 0) >= 0
+}
+
+fn test_decode_srv_short() -> bool {
+    let w = hex("0001 8000 0000 0001 0000 0000 00 0021 0001 00000000 0006 000100020003")
+    return same(&decode_err(&w), "malformed rdata")
+}
+
+fn test_decode_srv_compressed_target_accepted() -> bool {
+    // A server should not compress the SRV target, but a reader accepts it.
+    let w = hex("0001 8000 0001 0001 0000 0000 0161 00 0021 0001 c00c 0021 0001 00000000 0008 000100020003 c00c")
+    let t = wire_text(&w)
+    return std::bytes_find_str(&t, "SRV\t1 2 3 a.\n", 0) >= 0
+}
+
+fn test_decode_caa_bad_tag() -> bool {
+    let w = hex("0001 8000 0000 0001 0000 0000 00 0101 0001 00000000 0005 00 03 612d62")
+    return same(&decode_err(&w), "malformed rdata")
+}
+
+fn test_decode_caa_empty_tag() -> bool {
+    let w = hex("0001 8000 0000 0001 0000 0000 00 0101 0001 00000000 0003 00 00 61")
+    return same(&decode_err(&w), "malformed rdata")
+}
+
+fn test_decode_caa_ok() -> bool {
+    let w = hex("0001 8000 0000 0001 0000 0000 00 0101 0001 00000000 000d 80 05 6973737565 6361 2e 6f7267")
+    let t = wire_text(&w)
+    return std::bytes_find_str(&t, "CAA\t128 issue \"ca.org\"\n", 0) >= 0
+}
+
+fn test_decode_opt_in_answer_rejected() -> bool {
+    let w = hex("0001 8000 0000 0001 0000 0000 00 0029 1000 00000000 0000")
+    return same(&decode_err(&w), "bad OPT record")
+}
+
+fn test_decode_two_opts_rejected() -> bool {
+    let w = hex("0001 8000 0000 0000 0000 0002 00 0029 1000 00000000 0000 00 0029 1000 00000000 0000")
+    return same(&decode_err(&w), "bad OPT record")
+}
+
+fn test_decode_opt_owner_not_root() -> bool {
+    let w = hex("0001 8000 0000 0000 0000 0001 0161 00 0029 1000 00000000 0000")
+    return same(&decode_err(&w), "bad OPT record")
+}
+
+fn test_decode_opt_bad_option_length() -> bool {
+    let w = hex("0001 8000 0000 0000 0000 0001 00 0029 1000 00000000 0006 000a 0005 0102")
+    return same(&decode_err(&w), "bad OPT record")
+}
+
+fn test_decode_unknown_type_raw() -> bool {
+    let w = hex("0001 8000 0000 0001 0000 0000 00 ff00 0001 00000010 0004 deadbeef")
+    match jet::decode(&w) {
+        Ok(m) => {
+            let r = &m.answers[0]
+            return r.rtype == 65280 && r.ttl == 16 && same(&rec_text(r), ".\t16\tIN\tTYPE65280\t\\# 4 deadbeef")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_decode_ttl_unsigned() -> bool {
+    let w = hex("0001 8000 0000 0001 0000 0000 00 0001 0001 ffffffff 0004 01020304")
+    match jet::decode(&w) {
+        Ok(m) => { return m.answers[0].ttl == 4294967295 }
+        Err(e) => { return false }
+    }
+}
+
+fn test_decode_minfo() -> bool {
+    let w = hex("0001 8000 0000 0001 0000 0000 00 000e 0001 00000000 0006 0161 00 0162 00")
+    let t = wire_text(&w)
+    return std::bytes_find_str(&t, "MINFO\ta. b.\n", 0) >= 0
+}
+
+fn test_decode_svcb_alias_with_params_rejected() -> bool {
+    let w = hex("0001 8000 0000 0001 0000 0000 00 0041 0001 00000000 0009 0000 00 0003 0002 01bb")
+    return same(&decode_err(&w), "malformed rdata")
+}
+
+fn test_decode_svcb_keys_out_of_order() -> bool {
+    let w = hex("0001 8000 0000 0001 0000 0000 00 0041 0001 00000000 000f 0001 00 0003 0002 01bb 0001 0003 026832")
+    return same(&decode_err(&w), "malformed rdata")
+}
+
+fn test_decode_svcb_port_wrong_length() -> bool {
+    let w = hex("0001 8000 0000 0001 0000 0000 00 0041 0001 00000000 0008 0001 00 0003 0001 01")
+    return same(&decode_err(&w), "malformed rdata")
+}
+
+fn test_decode_svcb_mandatory_missing_key() -> bool {
+    // mandatory=port, but no port.
+    let w = hex("0001 8000 0000 0001 0000 0000 00 0041 0001 00000000 0009 0001 00 0000 0002 0003")
+    return same(&decode_err(&w), "malformed rdata")
+}
+
+fn test_decode_svcb_no_default_alpn_needs_alpn() -> bool {
+    let w = hex("0001 8000 0000 0001 0000 0000 00 0041 0001 00000000 0007 0001 00 0002 0000")
+    return same(&decode_err(&w), "malformed rdata")
+}
+
+fn test_decode_svcb_full() -> bool {
+    // HTTPS 1 . alpn="h2,h3" port="443" ipv4hint="192.0.2.1"
+    let w = hex("0001 8000 0000 0001 0000 0000 00 0041 0001 0000012c 001b 0001 00 0001 0006 026832 026833 0003 0002 01bb 0004 0004 c0000201")
+    let t = wire_text(&w)
+    return same(&t, ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n;; flags: qr; QUERY: 0, ANSWER: 1, AUTHORITY: 0, ADDITIONAL: 0\n\n;; ANSWER SECTION:\n.\t300\tIN\tHTTPS\t1 . alpn=\"h2,h3\" port=\"443\" ipv4hint=\"192.0.2.1\"\n")
+}
+
+fn test_decode_question_only() -> bool {
+    let q = jet::query_new(&nm("example.com"), 28, 1, 7, true, 0)
+    match jet::encode(&q) {
+        Ok(w) => {
+            match jet::decode(&w) {
+                Ok(m) => {
+                    let qq = &m.questions[0]
+                    return len(m.questions) == 1 && qq.qtype == 28 && qq.qclass == 1 && m.header.rd && !m.header.qr && m.header.id == 7 && !m.edns.present
+                }
+                Err(e) => { return false }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Encoding
+// ---------------------------------------------------------------------------
+
+fn test_encode_reproduces_dnspython_bytes() -> bool {
+    let w = hex(&sample_hex())
+    match jet::decode(&w) {
+        Ok(m) => { return same(&encode_hex(&m), &sample_hex()) }
+        Err(e) => { return false }
+    }
+}
+
+fn test_encode_reproduces_dnspython_edns_bytes() -> bool {
+    let w = hex(&sample_edns_hex())
+    match jet::decode(&w) {
+        Ok(m) => { return same(&encode_hex(&m), &sample_edns_hex()) }
+        Err(e) => { return false }
+    }
+}
+
+fn test_encode_query_bytes() -> bool {
+    let q = jet::query_new(&nm("example.com"), 1, 1, 4660, true, 1232)
+    return same(&encode_hex(&q), "123401000001000000000001076578616d706c6503636f6d000001000100002904d0000000000000")
+}
+
+fn test_encode_no_compression() -> bool {
+    let w = hex(&sample_hex())
+    match jet::decode(&w) {
+        Ok(m) => {
+            match jet::encode_with(&m, false) {
+                Ok(plain) => {
+                    // Longer, and it decodes to the same thing.
+                    let t1 = wire_text(&plain)
+                    let t2 = wire_text(&w)
+                    return len(plain) > len(w) && std::bytes_eq(&t1, &t2)
+                }
+                Err(e) => { return false }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_encode_compresses_case_insensitively() -> bool {
+    var m = jet::message_new()
+    m.header.id = 1
+    m.header.qr = true
+    push(m.questions, Question { name: nm("Example.COM"), qtype: 1, qclass: 1 })
+    push(m.answers, a_rr("example.com", 5, "192.0.2.1"))
+    // Header, question (13 + 4), answer owner is a 2-byte pointer.
+    return same(&encode_hex(&m), "000180000001000100000000074578616d706c6503434f4d0000010001c00c00010001000000050004c0000201")
+}
+
+fn test_encode_suffix_pointer() -> bool {
+    var m = jet::message_new()
+    push(m.questions, Question { name: nm("a.example.com"), qtype: 1, qclass: 1 })
+    push(m.answers, a_rr("b.example.com", 0, "192.0.2.1"))
+    // The answer owner is "b" and a pointer to example.com at offset 14.
+    return same(&encode_hex(&m), "0000000000010001000000000161076578616d706c6503636f6d00000100010162c00e00010001000000000004c0000201")
+}
+
+fn test_encode_srv_target_not_compressed() -> bool {
+    var m = jet::message_new()
+    push(m.questions, Question { name: nm("example.com"), qtype: 33, qclass: 1 })
+    let d = jet::rdata_srv(1, 2, 3, &nm("example.com"))
+    push(m.answers, rr("example.com", 33, 0, &d))
+    return same(&encode_hex(&m), "000000000001000100000000076578616d706c6503636f6d0000210001c00c00210001000000000013000100020003076578616d706c6503636f6d00")
+}
+
+fn test_encode_mx_exchange_compressed() -> bool {
+    var m = jet::message_new()
+    push(m.questions, Question { name: nm("example.com"), qtype: 15, qclass: 1 })
+    let d = jet::rdata_mx(10, &nm("mail.example.com"))
+    push(m.answers, rr("example.com", 15, 0, &d))
+    return same(&encode_hex(&m), "000000000001000100000000076578616d706c6503636f6d00000f0001c00c000f0001000000000009000a046d61696cc00c")
+}
+
+fn test_encode_rcode_needs_edns() -> bool {
+    var m = jet::message_new()
+    m.header.rcode = 16
+    let bad = same(&encode_hex(&m), "ERR value out of range")
+    m.edns = jet::edns_new(512)
+    let w = encode_hex(&m)
+    // Header rcode 0, OPT TTL 01000000.
+    return bad && same(&w, "0000000000000000000000010000290200010000000000")
+}
+
+fn test_encode_bad_values() -> bool {
+    var m = jet::message_new()
+    m.header.id = 70000
+    let a = same(&encode_hex(&m), "ERR value out of range")
+    var m2 = jet::message_new()
+    push(m2.answers, jet::record_new(&nm("a"), 1, 1, -1, &hex("01020304")))
+    let c = same(&encode_hex(&m2), "ERR value out of range")
+    var m3 = jet::message_new()
+    var bad: bytes = seq_new()
+    push(bad, 3)
+    push(bad, 'a')
+    push(m3.questions, Question { name: bad, qtype: 1, qclass: 1 })
+    let d = same(&encode_hex(&m3), "ERR value out of range")
+    return a && c && d
+}
+
+fn test_encode_bad_cname_rdata() -> bool {
+    var m = jet::message_new()
+    push(m.answers, jet::record_new(&nm("a"), 5, 1, 0, &hex("0361")))
+    return same(&encode_hex(&m), "ERR malformed rdata")
+}
+
+fn test_encode_rdata_too_large() -> bool {
+    var m = jet::message_new()
+    var big: bytes = seq_new()
+    for i in 0..65536 {
+        push(big, 0)
+    }
+    push(m.answers, jet::record_new(&nm("a"), 65280, 1, 0, &big))
+    return same(&encode_hex(&m), "ERR too large")
+}
+
+fn test_encode_edns_options() -> bool {
+    var m = jet::message_new()
+    var e = jet::edns_new(4096)
+    e.flags = 32768
+    push(e.options, EdnsOption { code: 8, data: hex("0001 1800 c00002") })
+    m.edns = e
+    return same(&encode_hex(&m), "000000000000000000000001000029100000008000000b0008000700011800c00002")
+}
+
+fn test_roundtrip_all_types() -> bool {
+    var m = jet::message_new()
+    m.header.id = 99
+    m.header.qr = true
+    m.header.aa = true
+    push(m.questions, Question { name: nm("x.test"), qtype: 255, qclass: 1 })
+    push(m.answers, a_rr("x.test", 1, "198.51.100.7"))
+    var a6 = jet::name_root()
+    match jet::ip_parse_str("2001:db8::7") {
+        Some(a) => { a6 = a }
+        None => { }
+    }
+    push(m.answers, rr("x.test", 28, 2, &a6))
+    push(m.answers, cname_rr("y.x.test", 3, "x.test"))
+    push(m.answers, rr("x.test", 2, 4, &jet::rdata_for_name(&nm("ns.x.test"))))
+    push(m.answers, rr("7.x.test", 12, 5, &jet::rdata_for_name(&nm("x.test"))))
+    push(m.answers, rr("x.test", 15, 6, &jet::rdata_mx(5, &nm("mx.x.test"))))
+    var strings: [bytes] = seq_new()
+    push(strings, b("v=spf1 -all"))
+    push(strings, b("say \"hi\""))
+    match jet::rdata_txt(&strings) {
+        Ok(d) => { push(m.answers, rr("x.test", 16, 7, &d)) }
+        Err(e) => { return false }
+    }
+    push(m.answers, soa_rr("x.test", 8, 300))
+    push(m.answers, rr("_s._tcp.x.test", 33, 9, &jet::rdata_srv(10, 20, 443, &nm("x.test"))))
+    match jet::rdata_caa(0, &b("issue"), &b("ca.example")) {
+        Ok(d) => { push(m.answers, rr("x.test", 257, 10, &d)) }
+        Err(e) => { return false }
+    }
+    var params: [SvcParam] = seq_new()
+    push(params, SvcParam { key: 3, value: hex("01bb") })
+    push(params, SvcParam { key: 1, value: hex("02683202 6833") })
+    push(m.answers, rr("x.test", 65, 11, &jet::rdata_svcb(1, &nm("x.test"), &params)))
+    match jet::encode(&m) {
+        Ok(w) => {
+            let t = wire_text(&w)
+            let want = ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 99\n;; flags: qr aa; QUERY: 1, ANSWER: 11, AUTHORITY: 0, ADDITIONAL: 0\n\n;; QUESTION SECTION:\n;x.test.\t\tIN\tANY\n\n;; ANSWER SECTION:\nx.test.\t1\tIN\tA\t198.51.100.7\nx.test.\t2\tIN\tAAAA\t2001:db8::7\ny.x.test.\t3\tIN\tCNAME\tx.test.\nx.test.\t4\tIN\tNS\tns.x.test.\n7.x.test.\t5\tIN\tPTR\tx.test.\nx.test.\t6\tIN\tMX\t5 mx.x.test.\nx.test.\t7\tIN\tTXT\t\"v=spf1 -all\" \"say \\\"hi\\\"\"\nx.test.\t8\tIN\tSOA\tns1.example.com. hostmaster.example.com. 1 7200 3600 1209600 300\n_s._tcp.x.test.\t9\tIN\tSRV\t10 20 443 x.test.\nx.test.\t10\tIN\tCAA\t0 issue \"ca.example\"\nx.test.\t11\tIN\tHTTPS\t1 x.test. alpn=\"h2,h3\" port=\"443\"\n"
+            match jet::decode(&w) {
+                Ok(m2) => {
+                    match jet::encode(&m2) {
+                        Ok(w2) => { return same(&t, &want) && std::bytes_eq(&w, &w2) }
+                        Err(e) => { return false }
+                    }
+                }
+                Err(e) => { return false }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_rdata_txt_errors() -> bool {
+    var none: [bytes] = seq_new()
+    var big: [bytes] = seq_new()
+    var s: bytes = seq_new()
+    for i in 0..256 {
+        push(s, 'x')
+    }
+    push(big, s)
+    var e1 = false
+    var e2 = false
+    match jet::rdata_txt(&none) {
+        Ok(d) => { }
+        Err(e) => { e1 = true }
+    }
+    match jet::rdata_txt(&big) {
+        Ok(d) => { }
+        Err(e) => { e2 = same(&b(&jet::error_text(e)), "too large") }
+    }
+    return e1 && e2
+}
+
+fn test_rdata_caa_bad_tag() -> bool {
+    match jet::rdata_caa(0, &b("is-sue"), &b("x")) {
+        Ok(d) => { return false }
+        Err(e) => { return true }
+    }
+}
+
+fn test_rdata_svcb_sorts_keys() -> bool {
+    var params: [SvcParam] = seq_new()
+    push(params, SvcParam { key: 4, value: hex("c0000201") })
+    push(params, SvcParam { key: 3, value: hex("0050") })
+    let d = jet::rdata_svcb(2, &jet::name_root(), &params)
+    return same(&to_hex(&d), "00020000030002005000040004c0000201")
+}
+
+// ---------------------------------------------------------------------------
+// Typed RDATA and presentation
+// ---------------------------------------------------------------------------
+
+fn test_rdata_typed_mx() -> bool {
+    let r = rr("a", 15, 0, &jet::rdata_mx(7, &nm("m.a")))
+    match jet::rdata(&r) {
+        Mx(p, x) => {
+            var t: bytes = seq_new()
+            jet::name_text(&x, &mut t)
+            return p == 7 && same(&t, "m.a.")
+        }
+        _ => { return false }
+    }
+}
+
+fn test_rdata_typed_soa() -> bool {
+    let r = soa_rr("a", 0, 77)
+    match jet::rdata(&r) {
+        Soa(s) => { return s.minimum == 77 && s.serial == 1 && s.expire == 1209600 }
+        _ => { return false }
+    }
+}
+
+fn test_rdata_typed_txt() -> bool {
+    let r = rr("a", 16, 0, &hex("026869 00 03616263"))
+    match jet::rdata(&r) {
+        Txt(v) => {
+            let mid = &v[1]
+            return len(v) == 3 && same(&v[0], "hi") && len(mid) == 0 && same(&v[2], "abc")
+        }
+        _ => { return false }
+    }
+}
+
+fn test_rdata_typed_srv() -> bool {
+    let r = rr("a", 33, 0, &jet::rdata_srv(1, 2, 3, &nm("t")))
+    match jet::rdata(&r) {
+        Srv(p, w, port, t) => { return p == 1 && w == 2 && port == 3 && len(t) == 3 }
+        _ => { return false }
+    }
+}
+
+fn test_rdata_typed_caa() -> bool {
+    let r = rr("a", 257, 0, &hex("80 05 696f646566 6d61696c746f3a78"))
+    match jet::rdata(&r) {
+        Caa(f, tag, v) => { return f == 128 && same(&tag, "iodef") && same(&v, "mailto:x") }
+        _ => { return false }
+    }
+}
+
+fn test_rdata_typed_svcb() -> bool {
+    let r = rr("a", 64, 0, &hex("0001 00 0003 0002 01bb"))
+    match jet::rdata(&r) {
+        Svcb(p, t, params) => { return p == 1 && len(t) == 1 && len(params) == 1 && params[0].key == 3 }
+        _ => { return false }
+    }
+}
+
+fn test_rdata_typed_invalid() -> bool {
+    let r = rr("a", 1, 0, &hex("0102"))
+    match jet::rdata(&r) {
+        Invalid => { return same(&rec_text(&r), "a.\t0\tIN\tA\t\\# 2 0102") }
+        _ => { return false }
+    }
+}
+
+fn test_rdata_typed_unknown() -> bool {
+    let r = rr("a", 99, 0, &hex("0161"))
+    match jet::rdata(&r) {
+        Unknown(d) => { return len(d) == 2 }
+        _ => { return false }
+    }
+}
+
+fn test_rdata_a_other_class_unknown() -> bool {
+    let n = nm("a")
+    let r = jet::record_new(&n, 1, 3, 0, &hex("01020304"))
+    match jet::rdata(&r) {
+        Unknown(d) => { return true }
+        _ => { return false }
+    }
+}
+
+fn test_record_address() -> bool {
+    let r = a_rr("a", 0, "10.1.2.3")
+    let m = rr("a", 15, 0, &jet::rdata_mx(1, &nm("b")))
+    var out: bytes = seq_new()
+    let ok = jet::record_address(&r, &mut out)
+    var out2: bytes = seq_new()
+    return ok && same(&to_hex(&out), "0a010203") && !jet::record_address(&m, &mut out2) && len(out2) == 0
+}
+
+fn test_record_target() -> bool {
+    let c = cname_rr("a", 0, "b.c")
+    let s = rr("a", 33, 0, &jet::rdata_srv(1, 1, 1, &nm("srv.c")))
+    let h = rr("a", 65, 0, &jet::rdata_svcb(0, &nm("h.c"), &seq_new()))
+    let t = rr("a", 16, 0, &hex("0161"))
+    var o1: bytes = seq_new()
+    var o2: bytes = seq_new()
+    var o3: bytes = seq_new()
+    var o4: bytes = seq_new()
+    let a = jet::record_target(&c, &mut o1)
+    let bb = jet::record_target(&s, &mut o2)
+    let cc = jet::record_target(&h, &mut o3)
+    let dd = jet::record_target(&t, &mut o4)
+    var t1: bytes = seq_new()
+    jet::name_text(&o1, &mut t1)
+    var t2: bytes = seq_new()
+    jet::name_text(&o2, &mut t2)
+    var t3: bytes = seq_new()
+    jet::name_text(&o3, &mut t3)
+    return a && bb && cc && !dd && same(&t1, "b.c.") && same(&t2, "srv.c.") && same(&t3, "h.c.")
+}
+
+fn test_text_txt_escapes() -> bool {
+    let d = hex("07 61225c62 0a7f20")
+    return same(&rd_text(16, &d), "\"a\\\"\\\\b\\010\\127 \"")
+}
+
+fn test_text_txt_utf8_as_decimal() -> bool {
+    let d = hex("02 c3a9")
+    return same(&rd_text(16, &d), "\"\\195\\169\"")
+}
+
+fn test_text_caa_value_escaped() -> bool {
+    let d = hex("00 03 746167 61226209")
+    return same(&rd_text(257, &d), "0 tag \"a\\\"b\\009\"")
+}
+
+fn test_text_generic_chunks() -> bool {
+    var d: bytes = seq_new()
+    for i in 0..66 {
+        push(d, (i % 16) as u8)
+    }
+    // As dnspython 2.9 writes it: groups of 128 hex digits.
+    var want: bytes = seq_new()
+    std::append_str(&mut want, "\\# 66 ")
+    for i in 0..4 {
+        std::append_str(&mut want, "000102030405060708090a0b0c0d0e0f")
+    }
+    std::append_str(&mut want, " 0001")
+    return std::bytes_eq(&rd_text(65280, &d), &want)
+}
+
+fn test_text_generic_empty() -> bool {
+    var d: bytes = seq_new()
+    return same(&rd_text(65280, &d), "\\# 0")
+}
+
+fn test_text_known_type_without_form_is_generic() -> bool {
+    // DS has a mnemonic but no typed form here.
+    let d = hex("1234 08 02 abcd")
+    let r = rr("a", 43, 60, &d)
+    return same(&rec_text(&r), "a.\t60\tIN\tDS\t\\# 6 12340802abcd")
+}
+
+fn test_text_svcb_mandatory_and_hints() -> bool {
+    let d = hex("0001 00 0000 0004 00010006 0001 0003 026833 0006 0010 20010db8000000000000000000000001")
+    return same(&rd_text(64, &d), "1 . mandatory=\"alpn,ipv6hint\" alpn=\"h3\" ipv6hint=\"2001:db8::1\"")
+}
+
+fn test_text_svcb_alpn_escapes() -> bool {
+    // One ALPN id "a,b\": the comma and backslash get a backslash, which is
+    // then escaped again as a character-string.
+    let d = hex("0001 00 0001 0005 04 612c625c")
+    return same(&rd_text(64, &d), "1 . alpn=\"a\\\\,b\\\\\\\\\"")
+}
+
+fn test_text_svcb_no_default_alpn_and_generic() -> bool {
+    let d = hex("0001 00 0001 0003 026832 0002 0000 0007 0003 2f7171 fde8 0000 fde9 0002 0122")
+    return same(&rd_text(65, &d), "1 . alpn=\"h2\" no-default-alpn dohpath=\"/qq\" key65000 key65001=\"\\001\\\"\"")
+}
+
+fn test_text_svcb_ech_base64() -> bool {
+    let d = hex("0001 00 0005 0007 0005 0102030405")
+    return same(&rd_text(65, &d), "1 . ech=\"AAUBAgMEBQ==\"")
+}
+
+fn test_text_svcb_ohttp_docpath() -> bool {
+    let d = hex("0001 00 0008 0000 000a 0005 0161 02 6262")
+    return same(&rd_text(64, &d), "1 . ohttp docpath=\"a,bb\"")
+}
+
+fn test_text_type_names() -> bool {
+    var out: bytes = seq_new()
+    jet::type_text(1, &mut out)
+    push(out, ' ')
+    jet::type_text(65, &mut out)
+    push(out, ' ')
+    jet::type_text(257, &mut out)
+    push(out, ' ')
+    jet::type_text(65280, &mut out)
+    push(out, ' ')
+    jet::type_text(0, &mut out)
+    return same(&out, "A HTTPS CAA TYPE65280 TYPE0")
+}
+
+fn test_type_parse() -> bool {
+    return jet::type_parse(&b("aaaa")) == 28 && jet::type_parse(&b("MX")) == 15 && jet::type_parse(&b("Type65280")) == 65280 && jet::type_parse(&b("TYPE65536")) == -1 && jet::type_parse(&b("nope")) == -1 && jet::type_parse(&b("TYPE")) == -1 && jet::type_parse(&b("https")) == 65
+}
+
+fn test_class_text_and_parse() -> bool {
+    var out: bytes = seq_new()
+    jet::class_text(1, &mut out)
+    jet::class_text(3, &mut out)
+    jet::class_text(4, &mut out)
+    jet::class_text(254, &mut out)
+    jet::class_text(255, &mut out)
+    jet::class_text(9, &mut out)
+    return same(&out, "INCHHSNONEANYCLASS9") && jet::class_parse(&b("ch")) == 3 && jet::class_parse(&b("CLASS42")) == 42 && jet::class_parse(&b("xx")) == -1
+}
+
+fn test_rcode_and_opcode_text() -> bool {
+    var out: bytes = seq_new()
+    jet::rcode_text(3, &mut out)
+    push(out, ' ')
+    jet::rcode_text(16, &mut out)
+    push(out, ' ')
+    jet::rcode_text(4000, &mut out)
+    push(out, ' ')
+    jet::opcode_text(5, &mut out)
+    push(out, ' ')
+    jet::opcode_text(9, &mut out)
+    return same(&out, "NXDOMAIN BADVERS RCODE4000 UPDATE OPCODE9")
+}
+
+fn test_question_text() -> bool {
+    let q = Question { name: nm("example.com"), qtype: 15, qclass: 1 }
+    var out: bytes = seq_new()
+    jet::question_text(&q, &mut out)
+    return same(&out, ";example.com.\t\tIN\tMX")
+}
+
+// ---------------------------------------------------------------------------
+// Addresses
+// ---------------------------------------------------------------------------
+
+fn test_ip_v4() -> bool {
+    return same(&ip_round("192.0.2.1"), "192.0.2.1") && same(&ip_round("0.0.0.0"), "0.0.0.0") && same(&ip_round("255.255.255.255"), "255.255.255.255")
+}
+
+fn test_ip_v4_bad() -> bool {
+    return same(&ip_round("256.0.0.1"), "BAD") && same(&ip_round("1.2.3"), "BAD") && same(&ip_round("1.2.3.4.5"), "BAD") && same(&ip_round("01.2.3.4"), "BAD") && same(&ip_round("1..2.3"), "BAD") && same(&ip_round(""), "BAD") && same(&ip_round("1.2.3.4 "), "BAD") && same(&ip_round("a.b.c.d"), "BAD") && same(&ip_round("1234.1.1.1"), "BAD")
+}
+
+fn test_ip_v6_compress() -> bool {
+    return same(&ip_round("2001:0db8:0000:0000:0000:0000:0000:0001"), "2001:db8::1") && same(&ip_round("::"), "::") && same(&ip_round("::1"), "::1") && same(&ip_round("1::"), "1::")
+}
+
+fn test_ip_v6_longest_run() -> bool {
+    return same(&ip_round("1:0:0:2:0:0:0:3"), "1:0:0:2::3") && same(&ip_round("1:0:0:2:0:0:3:4"), "1::2:0:0:3:4")
+}
+
+fn test_ip_v6_single_zero_not_shortened() -> bool {
+    return same(&ip_round("1:2:3:4:5:6:0:8"), "1:2:3:4:5:6:0:8")
+}
+
+fn test_ip_v6_mapped() -> bool {
+    return same(&ip_round("::ffff:192.0.2.1"), "::ffff:192.0.2.1") && same(&ip_round("::ffff:c000:0201"), "::ffff:192.0.2.1")
+}
+
+fn test_ip_v6_compatible() -> bool {
+    return same(&ip_round("::1.2.3.4"), "::1.2.3.4") && same(&ip_round("::0.0.1.2"), "::102")
+}
+
+fn test_ip_v6_upper_input() -> bool {
+    return same(&ip_round("2001:DB8::ABCD"), "2001:db8::abcd")
+}
+
+fn test_ip_v6_bad() -> bool {
+    return same(&ip_round(":1"), "BAD") && same(&ip_round("1:"), "BAD") && same(&ip_round("1::2::3"), "BAD") && same(&ip_round("12345::"), "BAD") && same(&ip_round("1:2:3:4:5:6:7"), "BAD") && same(&ip_round("1:2:3:4:5:6:7:8:9"), "BAD") && same(&ip_round("::g"), "BAD") && same(&ip_round("1:2:3:4:5:6:7::8"), "BAD") && same(&ip_round("::1.2.3"), "BAD") && same(&ip_round("fe80::1%1"), "BAD")
+}
+
+fn test_ip_v6_full_with_v4() -> bool {
+    return same(&ip_round("1:2:3:4:5:6:1.2.3.4"), "1:2:3:4:5:6:102:304")
+}
+
+fn test_ip_text_bad_length() -> bool {
+    var out: bytes = seq_new()
+    jet::ip_text(&hex("0102"), &mut out)
+    return same(&out, "?")
+}
+
+fn test_reverse_v4() -> bool {
+    var out: bytes = seq_new()
+    jet::name_text(&jet::reverse_name(&hex("c0000201")), &mut out)
+    return same(&out, "1.2.0.192.in-addr.arpa.")
+}
+
+fn test_reverse_v6() -> bool {
+    var out: bytes = seq_new()
+    jet::name_text(&jet::reverse_name(&hex("20010db8000000000000000000000001")), &mut out)
+    return same(&out, "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa.")
+}
+
+fn test_reverse_bad_length() -> bool {
+    let r = jet::reverse_name(&hex("0102"))
+    return len(r) == 0
+}
+
+// ---------------------------------------------------------------------------
+// resolv.conf
+// ---------------------------------------------------------------------------
+
+fn server_list(c: &Config) -> bytes {
+    var out: bytes = seq_new()
+    for i in 0..len(c.servers) {
+        if i > 0 {
+            push(out, ' ')
+        }
+        jet::ip_text(&c.servers[i], &mut out)
+        push(out, '#')
+        std::append_i64_decimal(&mut out, c.ports[i] as i64)
+        if c.scopes[i] != 0 {
+            push(out, '%')
+            std::append_i64_decimal(&mut out, c.scopes[i] as i64)
+        }
+    }
+    return out
+}
+
+fn search_list(c: &Config) -> bytes {
+    var out: bytes = seq_new()
+    for i in 0..len(c.search) {
+        if i > 0 {
+            push(out, ' ')
+        }
+        jet::name_text(&c.search[i], &mut out)
+    }
+    return out
+}
+
+fn test_resolv_basic() -> bool {
+    let c = jet::parse_resolv_conf(&b("# comment\nnameserver 192.0.2.53\nnameserver 2001:db8::53\nsearch corp.example example.org\noptions ndots:2 timeout:3 attempts:4 rotate\n"))
+    return same(&server_list(&c), "192.0.2.53#53 2001:db8::53#53") && same(&search_list(&c), "corp.example. example.org.") && c.ndots == 2 && c.timeout_ms == 3000 && c.attempts == 4 && c.rotate
+}
+
+fn test_resolv_defaults() -> bool {
+    let c = jet::parse_resolv_conf(&b(""))
+    return same(&server_list(&c), "127.0.0.1#53") && len(c.search) == 0 && c.ndots == 1 && c.timeout_ms == 5000 && c.attempts == 2 && !c.rotate && !c.tcp_only && c.udp_size == 1232
+}
+
+fn test_resolv_max_three_servers() -> bool {
+    let c = jet::parse_resolv_conf(&b("nameserver 10.0.0.1\nnameserver 10.0.0.2\nnameserver 10.0.0.3\nnameserver 10.0.0.4\n"))
+    return same(&server_list(&c), "10.0.0.1#53 10.0.0.2#53 10.0.0.3#53")
+}
+
+fn test_resolv_bad_server_skipped() -> bool {
+    let c = jet::parse_resolv_conf(&b("nameserver dns.example\nnameserver 10.0.0.9\n"))
+    return same(&server_list(&c), "10.0.0.9#53")
+}
+
+fn test_resolv_scope() -> bool {
+    let c = jet::parse_resolv_conf(&b("nameserver fe80::1%3\nnameserver 10.0.0.1%3\n"))
+    return same(&server_list(&c), "fe80::1#53%3")
+}
+
+fn test_resolv_last_search_wins() -> bool {
+    let c = jet::parse_resolv_conf(&b("search a.example b.example\ndomain c.example\n"))
+    let d = jet::parse_resolv_conf(&b("domain c.example\nsearch a.example b.example\n"))
+    return same(&search_list(&c), "c.example.") && same(&search_list(&d), "a.example. b.example.")
+}
+
+fn test_resolv_comments_inline() -> bool {
+    let c = jet::parse_resolv_conf(&b("nameserver 10.1.1.1 # main\nsearch x.example ; y.example\n;nameserver 10.2.2.2\n"))
+    return same(&server_list(&c), "10.1.1.1#53") && same(&search_list(&c), "x.example.")
+}
+
+fn test_resolv_option_caps() -> bool {
+    let c = jet::parse_resolv_conf(&b("options ndots:99 timeout:100 attempts:9\n"))
+    let d = jet::parse_resolv_conf(&b("options timeout:0 attempts:0 ndots:0\n"))
+    return c.ndots == 15 && c.timeout_ms == 30000 && c.attempts == 5 && d.timeout_ms == 1000 && d.attempts == 1 && d.ndots == 0
+}
+
+fn test_resolv_bad_options_ignored() -> bool {
+    let c = jet::parse_resolv_conf(&b("options ndots: ndots:x timeout attempts:-1 inet6 single-request\n"))
+    return c.ndots == 1 && c.timeout_ms == 5000 && c.attempts == 2
+}
+
+fn test_resolv_use_vc_edns() -> bool {
+    let c = jet::parse_resolv_conf(&b("options use-vc edns0\n"))
+    return c.tcp_only && c.udp_size == 1232
+}
+
+fn test_resolv_tabs_and_crlf() -> bool {
+    let c = jet::parse_resolv_conf(&b("nameserver\t10.0.0.7\r\nsearch\tlan.example\r\n"))
+    return same(&server_list(&c), "10.0.0.7#53") && same(&search_list(&c), "lan.example.")
+}
+
+fn test_resolv_missing_file() -> bool {
+    let c = jet::load_resolv_conf("/nonexistent/resolv.conf")
+    return same(&server_list(&c), "127.0.0.1#53")
+}
+
+fn test_config_add_server() -> bool {
+    var c = jet::default_config()
+    let a = jet::config_add_server_str(&mut c, "192.0.2.1", 5353)
+    let x = jet::config_add_server_str(&mut c, "192.0.2.1", 0)
+    let y = jet::config_add_server_str(&mut c, "bogus", 53)
+    let z = jet::config_add_server_str(&mut c, "fe80::1%x", 53)
+    return a && !x && !y && !z && same(&server_list(&c), "192.0.2.1#5353")
+}
+
+fn test_config_add_search_limit() -> bool {
+    var c = jet::default_config()
+    var ok = true
+    for i in 0..32 {
+        ok = ok && jet::config_add_search(&mut c, &b("x.example"))
+    }
+    var d = jet::default_config()
+    return ok && !jet::config_add_search(&mut c, &b("y.example")) && !jet::config_add_search(&mut d, &b("a..b"))
+}
+
+fn test_config_clone() -> bool {
+    let c = jet::parse_resolv_conf(&b("nameserver 10.0.0.1\nsearch a.example\noptions ndots:3\n"))
+    let d = jet::config_clone(&c)
+    return same(&server_list(&d), "10.0.0.1#53") && same(&search_list(&d), "a.example.") && d.ndots == 3
+}
+
+// ---------------------------------------------------------------------------
+// hosts
+// ---------------------------------------------------------------------------
+
+fn hosts_sample() -> Hosts {
+    return jet::hosts_parse(&b("# hosts\n127.0.0.1 localhost loopback\n::1 localhost ip6-localhost\n192.0.2.10 web.example web # the web server\n192.0.2.11\tmail.example\n192.0.2.10 Web.Example\nbogus line here\nfe80::1%eth0 router.local\n2001:db8::10 web.example\n"))
+}
+
+fn lookup_text(h: &Hosts, name: &str, family: i32) -> bytes {
+    var addrs: [bytes] = seq_new()
+    let n = jet::hosts_lookup(h, &b(name), family, &mut addrs)
+    var out: bytes = seq_new()
+    for i in 0..len(addrs) {
+        if i > 0 {
+            push(out, ' ')
+        }
+        jet::ip_text(&addrs[i], &mut out)
+    }
+    return out
+}
+
+fn test_hosts_entries() -> bool {
+    let h = hosts_sample()
+    return len(h.entries) == 7
+}
+
+fn test_hosts_lookup_both() -> bool {
+    let h = hosts_sample()
+    return same(&lookup_text(&h, "localhost", 0), "127.0.0.1 ::1")
+}
+
+fn test_hosts_lookup_family() -> bool {
+    let h = hosts_sample()
+    return same(&lookup_text(&h, "localhost", 4), "127.0.0.1") && same(&lookup_text(&h, "localhost", 6), "::1")
+}
+
+fn test_hosts_case_dot_and_dedupe() -> bool {
+    let h = hosts_sample()
+    return same(&lookup_text(&h, "WEB.example.", 0), "192.0.2.10 2001:db8::10")
+}
+
+fn test_hosts_alias() -> bool {
+    let h = hosts_sample()
+    return same(&lookup_text(&h, "web", 0), "192.0.2.10") && same(&lookup_text(&h, "ip6-localhost", 0), "::1")
+}
+
+fn test_hosts_comment_and_tab() -> bool {
+    let h = hosts_sample()
+    return same(&lookup_text(&h, "mail.example", 0), "192.0.2.11") && same(&lookup_text(&h, "the", 0), "")
+}
+
+fn test_hosts_zone_dropped() -> bool {
+    let h = hosts_sample()
+    return same(&lookup_text(&h, "router.local", 0), "fe80::1")
+}
+
+fn test_hosts_canonical() -> bool {
+    let h = hosts_sample()
+    var out: bytes = seq_new()
+    let ok = jet::hosts_canonical(&h, &b("loopback"), &mut out)
+    var none: bytes = seq_new()
+    return ok && same(&out, "localhost") && !jet::hosts_canonical(&h, &b("nope"), &mut none)
+}
+
+fn test_hosts_reverse() -> bool {
+    let h = hosts_sample()
+    var out: bytes = seq_new()
+    let ok = jet::hosts_reverse(&h, &hex("c000020a"), &mut out)
+    var none: bytes = seq_new()
+    return ok && same(&out, "web.example") && !jet::hosts_reverse(&h, &hex("c000020c"), &mut none)
+}
+
+fn test_hosts_missing_file() -> bool {
+    let h = jet::hosts_load("/nonexistent/hosts")
+    return len(h.entries) == 0
+}
+
+fn test_hosts_empty_and_junk() -> bool {
+    let h = jet::hosts_parse(&b("\n\n   \n#only\n1.2.3.4\n1.2.3.4.5 x\n"))
+    return len(h.entries) == 0
+}
+
+// ---------------------------------------------------------------------------
+// Cache
+// ---------------------------------------------------------------------------
+
+fn found_answer(name: &str, ttl: i64) -> Answer {
+    var a = jet::answer_clone(&neg_answer(name, 0, false))
+    a.status = Status::Found
+    a.ttl = ttl
+    push(a.records, a_rr(name, ttl, "192.0.2.1"))
+    return a
+}
+
+fn neg_answer(name: &str, ttl: i64, nx: bool) -> Answer {
+    var st = Status::NoData
+    if nx {
+        st = Status::NxDomain
+    }
+    return Answer { status: st, rcode: 0, qname: nm(name), qtype: 1, qclass: 1, canonical: nm(name), records: seq_new(), chain: seq_new(), ttl: ttl, response: hex("00"), server: 0, tcp: false, queries: 1, from_cache: false }
+}
+
+fn test_cache_put_get() -> bool {
+    var c = jet::cache_new(10, 86400, 3600)
+    let a = found_answer("www.example", 300)
+    let ok = jet::cache_put(&mut c, &a, 1000)
+    match jet::cache_get(&mut c, &nm("WWW.example"), 1, 1, 1000) {
+        Some(x) => { return ok && x.from_cache && x.ttl == 300 && len(x.records) == 1 && len(x.response) == 0 && c.hits == 1 }
+        None => { return false }
+    }
+}
+
+fn test_cache_ttl_decreases() -> bool {
+    var c = jet::cache_new(10, 86400, 3600)
+    let ok = jet::cache_put(&mut c, &found_answer("a.example", 300), 0)
+    match jet::cache_get(&mut c, &nm("a.example"), 1, 1, 100500) {
+        Some(x) => { return x.ttl == 199 && x.records[0].ttl == 199 }
+        None => { return false }
+    }
+}
+
+fn test_cache_expiry() -> bool {
+    var c = jet::cache_new(10, 86400, 3600)
+    let ok = jet::cache_put(&mut c, &found_answer("a.example", 10), 0)
+    let before = jet::cache_len(&c)
+    match jet::cache_get(&mut c, &nm("a.example"), 1, 1, 10000) {
+        Some(x) => { return false }
+        None => { return before == 1 && jet::cache_len(&c) == 0 && c.misses == 1 }
+    }
+}
+
+fn test_cache_type_and_class_distinct() -> bool {
+    var c = jet::cache_new(10, 86400, 3600)
+    let ok = jet::cache_put(&mut c, &found_answer("a.example", 60), 0)
+    var miss1 = false
+    var miss2 = false
+    match jet::cache_get(&mut c, &nm("a.example"), 28, 1, 0) {
+        Some(x) => { }
+        None => { miss1 = true }
+    }
+    match jet::cache_get(&mut c, &nm("a.example"), 1, 3, 0) {
+        Some(x) => { }
+        None => { miss2 = true }
+    }
+    return miss1 && miss2
+}
+
+fn test_cache_negative_cap() -> bool {
+    var c = jet::cache_new(10, 86400, 60)
+    let ok = jet::cache_put(&mut c, &neg_answer("nx.example", 3600, true), 0)
+    var hit_early = false
+    match jet::cache_get(&mut c, &nm("nx.example"), 1, 1, 59000) {
+        Some(x) => { hit_early = x.ttl == 1 }
+        None => { }
+    }
+    match jet::cache_get(&mut c, &nm("nx.example"), 1, 1, 60000) {
+        Some(x) => { return false }
+        None => { return ok && hit_early }
+    }
+}
+
+fn test_cache_positive_cap() -> bool {
+    var c = jet::cache_new(10, 100, 60)
+    let ok = jet::cache_put(&mut c, &found_answer("a.example", 1000000), 0)
+    match jet::cache_get(&mut c, &nm("a.example"), 1, 1, 0) {
+        Some(x) => { return x.ttl == 100 }
+        None => { return false }
+    }
+}
+
+fn test_cache_zero_ttl_not_stored() -> bool {
+    var c = jet::cache_new(10, 86400, 3600)
+    return !jet::cache_put(&mut c, &found_answer("a.example", 0), 0) && jet::cache_len(&c) == 0
+}
+
+fn test_cache_failures_not_stored() -> bool {
+    var c = jet::cache_new(10, 86400, 3600)
+    var a = found_answer("a.example", 60)
+    a.status = Status::ServFail
+    var t = found_answer("b.example", 60)
+    t.status = Status::Timeout
+    return !jet::cache_put(&mut c, &a, 0) && !jet::cache_put(&mut c, &t, 0)
+}
+
+fn test_cache_disabled() -> bool {
+    var c = jet::cache_new(0, 86400, 3600)
+    return !jet::cache_put(&mut c, &found_answer("a.example", 60), 0)
+}
+
+fn test_cache_evicts_expired_first() -> bool {
+    var c = jet::cache_new(2, 86400, 3600)
+    let a = jet::cache_put(&mut c, &found_answer("a.example", 10), 0)
+    let x = jet::cache_put(&mut c, &found_answer("b.example", 1000), 0)
+    let y = jet::cache_put(&mut c, &found_answer("c.example", 1000), 20000)
+    var b_kept = false
+    match jet::cache_get(&mut c, &nm("b.example"), 1, 1, 20000) {
+        Some(z) => { b_kept = true }
+        None => { }
+    }
+    return jet::cache_len(&c) == 2 && b_kept
+}
+
+fn test_cache_evicts_soonest() -> bool {
+    var c = jet::cache_new(2, 86400, 3600)
+    let a = jet::cache_put(&mut c, &found_answer("a.example", 500), 0)
+    let x = jet::cache_put(&mut c, &found_answer("b.example", 100), 0)
+    let y = jet::cache_put(&mut c, &found_answer("c.example", 1000), 0)
+    var a_kept = false
+    var b_gone = false
+    match jet::cache_get(&mut c, &nm("a.example"), 1, 1, 1) {
+        Some(z) => { a_kept = true }
+        None => { }
+    }
+    match jet::cache_get(&mut c, &nm("b.example"), 1, 1, 1) {
+        Some(z) => { }
+        None => { b_gone = true }
+    }
+    return a_kept && b_gone && jet::cache_len(&c) == 2
+}
+
+fn test_cache_replace_same_key() -> bool {
+    var c = jet::cache_new(1, 86400, 3600)
+    let a = jet::cache_put(&mut c, &found_answer("a.example", 50), 0)
+    let x = jet::cache_put(&mut c, &found_answer("A.EXAMPLE", 70), 0)
+    match jet::cache_get(&mut c, &nm("a.example"), 1, 1, 0) {
+        Some(z) => { return z.ttl == 70 && jet::cache_len(&c) == 1 }
+        None => { return false }
+    }
+}
+
+fn test_cache_clear() -> bool {
+    var c = jet::cache_new(10, 86400, 3600)
+    let a = jet::cache_put(&mut c, &found_answer("a.example", 50), 0)
+    jet::cache_clear(&mut c)
+    return jet::cache_len(&c) == 0
+}
+
+// ---------------------------------------------------------------------------
+// The resolver state machine
+// ---------------------------------------------------------------------------
+
+// Two servers, 1 s timeout, 2 rounds, no search list.
+fn cfg2() -> Config {
+    var c = jet::default_config()
+    let x = jet::config_add_server_str(&mut c, "192.0.2.1", 53)
+    let y = jet::config_add_server_str(&mut c, "192.0.2.2", 53)
+    c.timeout_ms = 1000
+    c.attempts = 2
+    return c
+}
+
+fn cfg_search() -> Config {
+    var c = cfg2()
+    let x = jet::config_add_search(&mut c, &b("a.test"))
+    let y = jet::config_add_search(&mut c, &b("b.test"))
+    return c
+}
+
+fn kind(a: Action) -> str {
+    match a {
+        Send => { return "send" }
+        Wait => { return "wait" }
+        Finished => { return "finished" }
+    }
+}
+
+fn is_kind(a: Action, want: &str) -> bool {
+    let k = kind(a)
+    if !std::bytes_eq_str(&b(&k), want) {
+        var msg: bytes = seq_new()
+        std::append_str(&mut msg, "action ")
+        std::append_str(&mut msg, &k)
+        std::append_str(&mut msg, ", want ")
+        std::append_str(&mut msg, want)
+        print(&msg)
+        return false
+    }
+    return true
+}
+
+fn new_tx(c: &Config, name: &str, qtype: i32) -> Transaction {
+    return jet::transaction_new(c, &b(name), qtype, jet::default_options(), 0)
+}
+
+// A reply to the transaction's current query, with this rcode.
+fn reply_to(tx: &Transaction, rcode: i32) -> Message {
+    var m = jet::message_new()
+    m.header.id = tx.id
+    m.header.qr = true
+    m.header.rd = true
+    m.header.ra = true
+    m.header.rcode = rcode
+    push(m.questions, Question { name: std::clone_bytes(&tx.qname), qtype: tx.qtype, qclass: tx.opts.qclass })
+    return m
+}
+
+fn wire(m: &Message) -> bytes {
+    match jet::encode(m) {
+        Ok(w) => { return w }
+        Err(e) => { return seq_new() }
+    }
+}
+
+// The outcome in one line: status | qname | canonical | ttl | chain | records.
+fn outcome(tx: &mut Transaction) -> bytes {
+    var out: bytes = seq_new()
+    match jet::tx_take(tx) {
+        Some(a) => {
+            std::append_str(&mut out, &jet::status_text(a.status))
+            push(out, '|')
+            jet::name_text(&a.qname, &mut out)
+            push(out, '|')
+            jet::name_text(&a.canonical, &mut out)
+            push(out, '|')
+            std::append_i64_decimal(&mut out, a.ttl)
+            push(out, '|')
+            for r in &a.chain {
+                jet::record_text(r, &mut out)
+                push(out, ';')
+            }
+            push(out, '|')
+            for r in &a.records {
+                jet::rdata_text(r.rtype, r.rclass, &r.rdata, &mut out)
+                push(out, ';')
+            }
+        }
+        None => { std::append_str(&mut out, "none") }
+    }
+    return out
+}
+
+// Reply with one A record for the current name.
+fn answer_a(tx: &mut Transaction, cache: &mut Cache, addr: &str, ttl: i64, now: i64) -> Action {
+    var m = reply_to(tx, 0)
+    var tmp: bytes = seq_new()
+    jet::name_text(&tx.qname, &mut tmp)
+    var d: bytes = seq_new()
+    match jet::ip_parse_str(addr) {
+        Some(a) => { d = a }
+        None => { }
+    }
+    push(m.answers, jet::record_new(&tx.qname, 1, 1, ttl, &d))
+    let w = wire(&m)
+    return jet::tx_reply(tx, cache, &w, now)
+}
+
+fn reply_rcode(tx: &mut Transaction, cache: &mut Cache, rcode: i32, now: i64) -> Action {
+    let m = reply_to(tx, rcode)
+    let w = wire(&m)
+    return jet::tx_reply(tx, cache, &w, now)
+}
+
+fn nx_with_soa(tx: &mut Transaction, cache: &mut Cache, soa_ttl: i64, minimum: i64, now: i64) -> Action {
+    var m = reply_to(tx, 3)
+    push(m.authority, soa_rr("test", soa_ttl, minimum))
+    let w = wire(&m)
+    return jet::tx_reply(tx, cache, &w, now)
+}
+
+fn nodata_with_soa(tx: &mut Transaction, cache: &mut Cache, now: i64) -> Action {
+    var m = reply_to(tx, 0)
+    push(m.authority, soa_rr("test", 900, 600))
+    let w = wire(&m)
+    return jet::tx_reply(tx, cache, &w, now)
+}
+
+fn no_cache() -> Cache {
+    return jet::cache_new(0, 0, 0)
+}
+
+fn test_tx_found() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "www.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    let first = is_kind(a, "send") && tx.server == 0 && !tx.tcp && tx.deadline == 1000
+    let r = answer_a(&mut tx, &mut c, "192.0.2.7", 300, 10)
+    return first && is_kind(r, "finished") && same(&outcome(&mut tx), "found|www.example.|www.example.|300||192.0.2.7;")
+}
+
+fn test_tx_query_shape() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "www.example", 28)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    match jet::decode(&tx.query) {
+        Ok(m) => {
+            let q = &m.questions[0]
+            var n: bytes = seq_new()
+            jet::name_text(&q.name, &mut n)
+            return m.header.id == tx.id && m.header.rd && !m.header.qr && q.qtype == 28 && q.qclass == 1 && same(&n, "www.example.") && m.edns.present && m.edns.udp_size == 1232
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_tx_ids_vary() -> bool {
+    var c = no_cache()
+    var ids: [i32] = seq_new()
+    for i in 0..8 {
+        var tx = new_tx(&cfg2(), "a.example", 1)
+        let a = jet::tx_start(&mut tx, &mut c, 0)
+        push(ids, tx.id)
+    }
+    var differ = false
+    for i in 1..8 {
+        if ids[i] != ids[0] {
+            differ = true
+        }
+    }
+    return differ
+}
+
+fn test_tx_wrong_id_ignored() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "a.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    var m = reply_to(&tx, 0)
+    m.header.id = (tx.id + 1) % 65536
+    let w = wire(&m)
+    let r1 = jet::tx_reply(&mut tx, &mut c, &w, 5)
+    let r2 = answer_a(&mut tx, &mut c, "192.0.2.1", 60, 6)
+    return is_kind(r1, "wait") && tx.ignored == 1 && is_kind(r2, "finished")
+}
+
+fn test_tx_query_not_response_ignored() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "a.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    var m = reply_to(&tx, 0)
+    m.header.qr = false
+    let w = wire(&m)
+    return is_kind(jet::tx_reply(&mut tx, &mut c, &w, 5), "wait")
+}
+
+fn test_tx_other_opcode_ignored() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "a.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    var m = reply_to(&tx, 0)
+    m.header.opcode = 4
+    let w = wire(&m)
+    return is_kind(jet::tx_reply(&mut tx, &mut c, &w, 5), "wait")
+}
+
+fn test_tx_wrong_question_ignored() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "a.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    var m1 = reply_to(&tx, 0)
+    m1.questions[0].qtype = 28
+    var m2 = reply_to(&tx, 0)
+    m2.questions[0].qclass = 3
+    var m3 = reply_to(&tx, 0)
+    m3.questions = seq_new()
+    push(m3.questions, Question { name: nm("b.example"), qtype: 1, qclass: 1 })
+    var m4 = reply_to(&tx, 0)
+    m4.questions = seq_new()
+    let w1 = wire(&m1)
+    let w2 = wire(&m2)
+    let w3 = wire(&m3)
+    let w4 = wire(&m4)
+    let r1 = jet::tx_reply(&mut tx, &mut c, &w1, 1)
+    let r2 = jet::tx_reply(&mut tx, &mut c, &w2, 1)
+    let r3 = jet::tx_reply(&mut tx, &mut c, &w3, 1)
+    let r4 = jet::tx_reply(&mut tx, &mut c, &w4, 1)
+    return is_kind(r1, "wait") && is_kind(r2, "wait") && is_kind(r3, "wait") && is_kind(r4, "wait") && tx.ignored == 4
+}
+
+fn test_tx_question_case_insensitive() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "a.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    var m = reply_to(&tx, 0)
+    m.questions[0] = Question { name: nm("A.EXAMPLE"), qtype: 1, qclass: 1 }
+    push(m.answers, a_rr("A.Example", 60, "192.0.2.3"))
+    let w = wire(&m)
+    let r = jet::tx_reply(&mut tx, &mut c, &w, 1)
+    return is_kind(r, "finished") && same(&outcome(&mut tx), "found|a.example.|a.example.|60||192.0.2.3;")
+}
+
+fn test_tx_short_garbage_ignored() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "a.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    let r = jet::tx_reply(&mut tx, &mut c, &hex("0102"), 1)
+    var empty: bytes = seq_new()
+    let r2 = jet::tx_reply(&mut tx, &mut c, &empty, 1)
+    return is_kind(r, "wait") && is_kind(r2, "wait")
+}
+
+fn test_tx_malformed_udp_ignored() -> bool {
+    // Trailing junk: over UDP the datagram is ignored and the real answer
+    // still counts.
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "a.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    var w = wire(&reply_to(&tx, 0))
+    push(w, 7)
+    let r = jet::tx_reply(&mut tx, &mut c, &w, 1)
+    let r2 = answer_a(&mut tx, &mut c, "192.0.2.1", 60, 2)
+    return is_kind(r, "wait") && tx.ignored == 1 && is_kind(r2, "finished")
+}
+
+fn test_tx_malformed_tcp_moves_on() -> bool {
+    var c = no_cache()
+    var cfg = cfg2()
+    cfg.tcp_only = true
+    var tx = new_tx(&cfg, "a.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    var w = wire(&reply_to(&tx, 0))
+    push(w, 7)
+    let r = jet::tx_reply(&mut tx, &mut c, &w, 1)
+    return is_kind(r, "send") && tx.server == 1 && tx.tcp
+}
+
+fn test_tx_truncated_cut_short_goes_tcp() -> bool {
+    // A TC answer cut in the middle of a record does not decode; the TC
+    // bit still sends the query over TCP.
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "a.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    var m = reply_to(&tx, 0)
+    m.header.tc = true
+    push(m.answers, a_rr("a.example", 60, "192.0.2.4"))
+    let full = wire(&m)
+    var w: bytes = seq_new()
+    std::append_byte_slice(&mut w, full[0:len(full) - 3])
+    let r = jet::tx_reply(&mut tx, &mut c, &w, 1)
+    return is_kind(r, "send") && tx.tcp && tx.server == 0
+}
+
+fn test_tx_truncated_to_tcp() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "a.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    let old = tx.id
+    var m = reply_to(&tx, 0)
+    m.header.tc = true
+    let w = wire(&m)
+    let r = jet::tx_reply(&mut tx, &mut c, &w, 100)
+    let switched = is_kind(r, "send") && tx.tcp && tx.server == 0 && tx.deadline == 1100
+    let r2 = answer_a(&mut tx, &mut c, "192.0.2.9", 60, 200)
+    match jet::tx_take(&mut tx) {
+        Some(ans) => { return switched && is_kind(r2, "finished") && ans.tcp && ans.queries == 2 && ans.server == 0 }
+        None => { return false }
+    }
+}
+
+fn test_tx_truncated_over_tcp_accepted() -> bool {
+    var c = no_cache()
+    var cfg = cfg2()
+    cfg.tcp_only = true
+    var tx = new_tx(&cfg, "a.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    var m = reply_to(&tx, 0)
+    m.header.tc = true
+    push(m.answers, a_rr("a.example", 60, "192.0.2.4"))
+    let w = wire(&m)
+    let r = jet::tx_reply(&mut tx, &mut c, &w, 1)
+    return tx.tcp && is_kind(r, "finished")
+}
+
+fn test_tx_servfail_next_server() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "a.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    let r = reply_rcode(&mut tx, &mut c, 2, 10)
+    let moved = is_kind(r, "send") && tx.server == 1
+    let r2 = answer_a(&mut tx, &mut c, "192.0.2.5", 60, 20)
+    match jet::tx_take(&mut tx) {
+        Some(ans) => { return moved && ans.server == 1 && status_is(ans.status, "found") }
+        None => { return false }
+    }
+}
+
+fn status_is(s: Status, want: &str) -> bool {
+    return same(&b(&jet::status_text(s)), want)
+}
+
+fn test_tx_refused_next_server() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "a.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    let r = reply_rcode(&mut tx, &mut c, 5, 10)
+    return is_kind(r, "send") && tx.server == 1
+}
+
+fn test_tx_all_servfail() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "a.example", 1)
+    var act = jet::tx_start(&mut tx, &mut c, 0)
+    var sends = 1
+    var guard = 0
+    while jet::action_is_wait(act) || kind_is(act, "send") {
+        act = reply_rcode(&mut tx, &mut c, 2, 10)
+        if kind_is(act, "send") {
+            sends = sends + 1
+        }
+        guard = guard + 1
+        if guard > 20 {
+            return false
+        }
+    }
+    return sends == 4 && same(&outcome(&mut tx), "server failure|a.example.|a.example.|0||")
+}
+
+fn kind_is(a: Action, want: &str) -> bool {
+    let k = kind(a)
+    return std::bytes_eq_str(&b(&k), want)
+}
+
+fn test_tx_timeout_next_server() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "a.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    let early = jet::tx_timeout(&mut tx, &mut c, 999)
+    let r = jet::tx_timeout(&mut tx, &mut c, 1000)
+    return is_kind(early, "wait") && is_kind(r, "send") && tx.server == 1 && tx.deadline == 2000
+}
+
+fn test_tx_all_timeouts() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "a.example", 1)
+    var act = jet::tx_start(&mut tx, &mut c, 0)
+    var now: i64 = 0
+    var order: bytes = seq_new()
+    while kind_is(act, "send") {
+        std::append_i64_decimal(&mut order, tx.server as i64)
+        now = tx.deadline
+        act = jet::tx_timeout(&mut tx, &mut c, now)
+    }
+    match jet::tx_take(&mut tx) {
+        Some(ans) => { return same(&order, "0101") && status_is(ans.status, "timed out") && ans.queries == 4 && now == 4000 }
+        None => { return false }
+    }
+}
+
+fn test_tx_attempts_one() -> bool {
+    var c = no_cache()
+    var cfg = cfg2()
+    cfg.attempts = 1
+    var tx = new_tx(&cfg, "a.example", 1)
+    var act = jet::tx_start(&mut tx, &mut c, 0)
+    var sends = 0
+    while kind_is(act, "send") {
+        sends = sends + 1
+        let dl = tx.deadline
+        act = jet::tx_timeout(&mut tx, &mut c, dl)
+    }
+    return sends == 2
+}
+
+fn test_tx_transport_failures() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "a.example", 1)
+    var act = jet::tx_start(&mut tx, &mut c, 0)
+    var sends = 0
+    while kind_is(act, "send") {
+        sends = sends + 1
+        act = jet::tx_failed(&mut tx, &mut c, 5)
+    }
+    return sends == 4 && same(&outcome(&mut tx), "servers unreachable|a.example.|a.example.|0||")
+}
+
+fn test_tx_formerr_drops_edns() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "a.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    let r = reply_rcode(&mut tx, &mut c, 1, 10)
+    var no_opt = false
+    match jet::decode(&tx.query) {
+        Ok(m) => { no_opt = !m.edns.present }
+        Err(e) => { }
+    }
+    let r2 = answer_a(&mut tx, &mut c, "192.0.2.1", 60, 20)
+    return is_kind(r, "send") && tx.server == 0 && no_opt && !tx.edns && is_kind(r2, "finished")
+}
+
+fn test_tx_formerr_without_edns_moves_on() -> bool {
+    var c = no_cache()
+    var cfg = cfg2()
+    cfg.udp_size = 0
+    var tx = new_tx(&cfg, "a.example", 1)
+    var act = jet::tx_start(&mut tx, &mut c, 0)
+    var no_opt = false
+    match jet::decode(&tx.query) {
+        Ok(m) => { no_opt = !m.edns.present }
+        Err(e) => { }
+    }
+    var guard = 0
+    while kind_is(act, "send") && guard < 10 {
+        act = reply_rcode(&mut tx, &mut c, 1, 10)
+        guard = guard + 1
+    }
+    return no_opt && guard == 4 && same(&outcome(&mut tx), "bad response|a.example.|a.example.|0||")
+}
+
+fn test_tx_error_without_question_accepted() -> bool {
+    // FORMERR with no question section (some servers do this): handled as
+    // an error from that server.
+    var c = no_cache()
+    var cfg = cfg2()
+    cfg.udp_size = 0
+    var tx = new_tx(&cfg, "a.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    var m = reply_to(&tx, 1)
+    m.questions = seq_new()
+    let w = wire(&m)
+    let r = jet::tx_reply(&mut tx, &mut c, &w, 1)
+    return is_kind(r, "send") && tx.server == 1
+}
+
+fn test_tx_nxdomain_negative_ttl() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "nx.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    let r = nx_with_soa(&mut tx, &mut c, 900, 300, 1)
+    return is_kind(r, "finished") && same(&outcome(&mut tx), "no such name|nx.example.|nx.example.|300||")
+}
+
+fn test_tx_negative_ttl_soa_ttl_smaller() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "nx.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    let r = nx_with_soa(&mut tx, &mut c, 120, 3600, 1)
+    return same(&outcome(&mut tx), "no such name|nx.example.|nx.example.|120||")
+}
+
+fn test_tx_nxdomain_without_soa() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "nx.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    let r = reply_rcode(&mut tx, &mut c, 3, 1)
+    return same(&outcome(&mut tx), "no such name|nx.example.|nx.example.|0||")
+}
+
+fn test_tx_nodata() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "a.example", 28)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    let r = nodata_with_soa(&mut tx, &mut c, 1)
+    return same(&outcome(&mut tx), "no records of that type|a.example.|a.example.|600||")
+}
+
+fn names_text(v: &[bytes]) -> bytes {
+    var out: bytes = seq_new()
+    for i in 0..len(v) {
+        if i > 0 {
+            push(out, ' ')
+        }
+        jet::name_text(&v[i], &mut out)
+    }
+    return out
+}
+
+fn test_search_names_short() -> bool {
+    let c = cfg_search()
+    return same(&names_text(&jet::search_names(&c, &b("host"), true)), "host.a.test. host.b.test. host.")
+}
+
+fn test_search_names_dotted() -> bool {
+    let c = cfg_search()
+    return same(&names_text(&jet::search_names(&c, &b("www.example"), true)), "www.example. www.example.a.test. www.example.b.test.")
+}
+
+fn test_search_names_ndots() -> bool {
+    var c = cfg_search()
+    c.ndots = 2
+    return same(&names_text(&jet::search_names(&c, &b("www.example"), true)), "www.example.a.test. www.example.b.test. www.example.")
+}
+
+fn test_search_names_absolute() -> bool {
+    let c = cfg_search()
+    return same(&names_text(&jet::search_names(&c, &b("host."), true)), "host.")
+}
+
+fn test_search_names_escaped_final_dot() -> bool {
+    // `host\.` has no final dot: the dot is part of the label.
+    let c = cfg_search()
+    return same(&names_text(&jet::search_names(&c, &b("host\\."), true)), "host\\..a.test. host\\..b.test. host\\..")
+}
+
+fn test_search_names_off() -> bool {
+    let c = cfg_search()
+    return same(&names_text(&jet::search_names(&c, &b("host"), false)), "host.")
+}
+
+fn test_search_names_bad() -> bool {
+    let c = cfg_search()
+    let v = jet::search_names(&c, &b("a..b"), true)
+    return len(v) == 0
+}
+
+fn test_tx_search_progression() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg_search(), "host", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    var first: bytes = seq_new()
+    jet::name_text(&tx.qname, &mut first)
+    let r = nx_with_soa(&mut tx, &mut c, 60, 60, 1)
+    var second: bytes = seq_new()
+    jet::name_text(&tx.qname, &mut second)
+    let r2 = answer_a(&mut tx, &mut c, "192.0.2.77", 60, 2)
+    return same(&first, "host.a.test.") && is_kind(r, "send") && same(&second, "host.b.test.") && same(&outcome(&mut tx), "found|host.b.test.|host.b.test.|60||192.0.2.77;")
+}
+
+fn test_tx_search_all_nx() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg_search(), "host", 1)
+    var act = jet::tx_start(&mut tx, &mut c, 0)
+    var n = 0
+    while kind_is(act, "send") {
+        act = nx_with_soa(&mut tx, &mut c, 60, 60, 1)
+        n = n + 1
+    }
+    return n == 3 && same(&outcome(&mut tx), "no such name|host.a.test.|host.a.test.|60||")
+}
+
+fn test_tx_search_nodata_preferred() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg_search(), "host", 1)
+    var act = jet::tx_start(&mut tx, &mut c, 0)
+    act = nx_with_soa(&mut tx, &mut c, 60, 60, 1)
+    act = nodata_with_soa(&mut tx, &mut c, 1)
+    act = nx_with_soa(&mut tx, &mut c, 60, 60, 1)
+    return is_kind(act, "finished") && same(&outcome(&mut tx), "no records of that type|host.b.test.|host.b.test.|600||")
+}
+
+fn test_tx_search_servfail_continues() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg_search(), "host", 1)
+    var act = jet::tx_start(&mut tx, &mut c, 0)
+    // Both servers, two rounds: SERVFAIL for host.a.test.
+    for i in 0..4 {
+        act = reply_rcode(&mut tx, &mut c, 2, 1)
+    }
+    var now: bytes = seq_new()
+    jet::name_text(&tx.qname, &mut now)
+    act = answer_a(&mut tx, &mut c, "192.0.2.2", 30, 2)
+    return same(&now, "host.b.test.") && same(&outcome(&mut tx), "found|host.b.test.|host.b.test.|30||192.0.2.2;")
+}
+
+fn test_tx_search_servfail_reported() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg_search(), "host", 1)
+    var act = jet::tx_start(&mut tx, &mut c, 0)
+    for i in 0..4 {
+        act = reply_rcode(&mut tx, &mut c, 2, 1)
+    }
+    act = nx_with_soa(&mut tx, &mut c, 60, 60, 1)
+    act = nx_with_soa(&mut tx, &mut c, 60, 60, 1)
+    return is_kind(act, "finished") && same(&outcome(&mut tx), "server failure|host.a.test.|host.a.test.|0||")
+}
+
+fn test_tx_search_timeout_stops() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg_search(), "host", 1)
+    var act = jet::tx_start(&mut tx, &mut c, 0)
+    var sends = 1
+    while kind_is(act, "send") {
+        let dl = tx.deadline
+        act = jet::tx_timeout(&mut tx, &mut c, dl)
+        if kind_is(act, "send") {
+            sends = sends + 1
+        }
+    }
+    return sends == 4 && same(&outcome(&mut tx), "timed out|host.a.test.|host.a.test.|0||")
+}
+
+fn test_tx_cname_in_one_response() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "www.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    var m = reply_to(&tx, 0)
+    push(m.answers, cname_rr("www.example", 600, "web.example"))
+    push(m.answers, a_rr("web.example", 100, "192.0.2.80"))
+    push(m.answers, a_rr("other.example", 100, "192.0.2.99"))
+    let w = wire(&m)
+    let r = jet::tx_reply(&mut tx, &mut c, &w, 1)
+    return is_kind(r, "finished") && same(&outcome(&mut tx), "found|www.example.|web.example.|100|www.example.\t600\tIN\tCNAME\tweb.example.;|192.0.2.80;")
+}
+
+fn test_tx_cname_chain_two_hops() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "a.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    var m = reply_to(&tx, 0)
+    push(m.answers, cname_rr("b.example", 50, "c.example"))
+    push(m.answers, a_rr("c.example", 100, "192.0.2.81"))
+    push(m.answers, cname_rr("a.example", 70, "b.example"))
+    let w = wire(&m)
+    let r = jet::tx_reply(&mut tx, &mut c, &w, 1)
+    return same(&outcome(&mut tx), "found|a.example.|c.example.|50|a.example.\t70\tIN\tCNAME\tb.example.;b.example.\t50\tIN\tCNAME\tc.example.;|192.0.2.81;")
+}
+
+fn test_tx_cname_requery() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "www.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    var m = reply_to(&tx, 0)
+    push(m.answers, cname_rr("www.example", 600, "cdn.example.net"))
+    let w = wire(&m)
+    let r = jet::tx_reply(&mut tx, &mut c, &w, 1)
+    var asked: bytes = seq_new()
+    jet::name_text(&tx.qname, &mut asked)
+    let r2 = answer_a(&mut tx, &mut c, "198.51.100.1", 20, 2)
+    return is_kind(r, "send") && same(&asked, "cdn.example.net.") && is_kind(r2, "finished") && same(&outcome(&mut tx), "found|www.example.|cdn.example.net.|20|www.example.\t600\tIN\tCNAME\tcdn.example.net.;|198.51.100.1;")
+}
+
+fn test_tx_cname_to_nodata() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "www.example", 28)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    var m = reply_to(&tx, 0)
+    push(m.answers, cname_rr("www.example", 600, "web.example"))
+    push(m.authority, soa_rr("example", 600, 60))
+    let w = wire(&m)
+    let r = jet::tx_reply(&mut tx, &mut c, &w, 1)
+    return is_kind(r, "finished") && same(&outcome(&mut tx), "no records of that type|www.example.|web.example.|60|www.example.\t600\tIN\tCNAME\tweb.example.;|")
+}
+
+fn test_tx_cname_to_nxdomain_stops_search() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg_search(), "www", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    var m = reply_to(&tx, 3)
+    push(m.answers, cname_rr("www.a.test", 600, "gone.example"))
+    push(m.authority, soa_rr("example", 600, 60))
+    let w = wire(&m)
+    let r = jet::tx_reply(&mut tx, &mut c, &w, 1)
+    return is_kind(r, "finished") && same(&outcome(&mut tx), "no such name|www.a.test.|gone.example.|60|www.a.test.\t600\tIN\tCNAME\tgone.example.;|")
+}
+
+fn test_tx_cname_loop_ends() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "a.example", 1)
+    var act = jet::tx_start(&mut tx, &mut c, 0)
+    var rounds = 0
+    while kind_is(act, "send") && rounds < 50 {
+        var m = reply_to(&tx, 0)
+        push(m.answers, cname_rr("a.example", 60, "b.example"))
+        push(m.answers, cname_rr("b.example", 60, "a.example"))
+        let w = wire(&m)
+        act = jet::tx_reply(&mut tx, &mut c, &w, 1)
+        rounds = rounds + 1
+    }
+    match jet::tx_take(&mut tx) {
+        Some(ans) => { return rounds < 50 && status_is(ans.status, "no records of that type") }
+        None => { return false }
+    }
+}
+
+fn test_tx_cname_query_not_chased() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "www.example", 5)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    var m = reply_to(&tx, 0)
+    push(m.answers, cname_rr("www.example", 600, "web.example"))
+    let w = wire(&m)
+    let r = jet::tx_reply(&mut tx, &mut c, &w, 1)
+    return same(&outcome(&mut tx), "found|www.example.|www.example.|600||web.example.;")
+}
+
+fn test_tx_chase_off() -> bool {
+    var c = no_cache()
+    var tx = jet::transaction_new(&cfg2(), &b("www.example"), 1, jet::exact_options(), 0)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    var m = reply_to(&tx, 0)
+    push(m.answers, cname_rr("www.example", 600, "web.example"))
+    push(m.answers, a_rr("web.example", 60, "192.0.2.1"))
+    let w = wire(&m)
+    let r = jet::tx_reply(&mut tx, &mut c, &w, 1)
+    match jet::tx_take(&mut tx) {
+        Some(ans) => { return status_is(ans.status, "no records of that type") && len(ans.response) == len(w) }
+        None => { return false }
+    }
+}
+
+fn test_tx_ttl_top_bit_is_zero() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "a.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    let r = answer_a(&mut tx, &mut c, "192.0.2.1", 2147483648, 1)
+    match jet::tx_take(&mut tx) {
+        Some(ans) => { return ans.ttl == 0 && ans.records[0].ttl == 2147483648 }
+        None => { return false }
+    }
+}
+
+fn test_tx_any_query() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "a.example", 255)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    var m = reply_to(&tx, 0)
+    push(m.answers, a_rr("a.example", 60, "192.0.2.1"))
+    push(m.answers, rr("a.example", 15, 30, &jet::rdata_mx(1, &nm("mx.example"))))
+    push(m.answers, a_rr("b.example", 60, "192.0.2.2"))
+    let w = wire(&m)
+    let r = jet::tx_reply(&mut tx, &mut c, &w, 1)
+    return same(&outcome(&mut tx), "found|a.example.|a.example.|30||192.0.2.1;1 mx.example.;")
+}
+
+fn test_tx_chaos_class() -> bool {
+    var c = no_cache()
+    var opts = jet::exact_options()
+    opts.qclass = 3
+    var tx = jet::transaction_new(&cfg2(), &b("version.bind"), 16, opts, 0)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    var m = reply_to(&tx, 0)
+    push(m.answers, jet::record_new(&nm("version.bind"), 16, 3, 0, &hex("03 392e39")))
+    let w = wire(&m)
+    let r = jet::tx_reply(&mut tx, &mut c, &w, 1)
+    return same(&outcome(&mut tx), "found|version.bind.|version.bind.|0||\"9.9\";")
+}
+
+fn test_tx_no_servers() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&jet::default_config(), "a.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    return is_kind(a, "finished") && same(&outcome(&mut tx), "no servers|a.example.|a.example.|0||")
+}
+
+fn test_tx_bad_name() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "a..example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    match jet::tx_take(&mut tx) {
+        Some(ans) => { return is_kind(a, "finished") && status_is(ans.status, "bad name") }
+        None => { return false }
+    }
+}
+
+fn test_tx_cache_hit() -> bool {
+    var c = jet::cache_new(10, 86400, 3600)
+    var tx = new_tx(&cfg2(), "a.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    let r = answer_a(&mut tx, &mut c, "192.0.2.1", 300, 0)
+    var tx2 = new_tx(&cfg2(), "A.example", 1)
+    let a2 = jet::tx_start(&mut tx2, &mut c, 100000)
+    match jet::tx_take(&mut tx2) {
+        Some(ans) => { return is_kind(a2, "finished") && ans.from_cache && ans.ttl == 200 && ans.queries == 0 && len(ans.records) == 1 }
+        None => { return false }
+    }
+}
+
+fn test_tx_cache_negative_hit_continues_search() -> bool {
+    var c = jet::cache_new(10, 86400, 3600)
+    var tx = new_tx(&cfg_search(), "host", 1)
+    var act = jet::tx_start(&mut tx, &mut c, 0)
+    act = nx_with_soa(&mut tx, &mut c, 60, 60, 0)
+    act = answer_a(&mut tx, &mut c, "192.0.2.6", 60, 0)
+    // Again: both candidates come from the cache, no query at all.
+    var tx2 = new_tx(&cfg_search(), "host", 1)
+    let a2 = jet::tx_start(&mut tx2, &mut c, 1000)
+    return is_kind(a2, "finished") && same(&outcome(&mut tx2), "found|host.b.test.|host.b.test.|59||192.0.2.6;")
+}
+
+fn test_tx_cache_off_by_option() -> bool {
+    var c = jet::cache_new(10, 86400, 3600)
+    var tx = new_tx(&cfg2(), "a.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    let r = answer_a(&mut tx, &mut c, "192.0.2.1", 300, 0)
+    var tx2 = jet::transaction_new(&cfg2(), &b("a.example"), 1, jet::exact_options(), 0)
+    let a2 = jet::tx_start(&mut tx2, &mut c, 1)
+    return is_kind(a2, "send")
+}
+
+fn test_tx_first_server() -> bool {
+    var c = no_cache()
+    var tx = jet::transaction_new(&cfg2(), &b("a.example"), 1, jet::default_options(), 3)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    let s0 = tx.server
+    let dl = tx.deadline
+    let r = jet::tx_timeout(&mut tx, &mut c, dl)
+    return s0 == 1 && tx.server == 0
+}
+
+fn test_tx_finished_stays_finished() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "a.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    let r = answer_a(&mut tx, &mut c, "192.0.2.1", 300, 0)
+    let r2 = answer_a(&mut tx, &mut c, "192.0.2.1", 300, 0)
+    let r3 = jet::tx_timeout(&mut tx, &mut c, 99999)
+    let r4 = jet::tx_failed(&mut tx, &mut c, 99999)
+    return is_kind(r2, "finished") && is_kind(r3, "finished") && is_kind(r4, "finished")
+}
+
+fn test_tx_take_once() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "a.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    let r = answer_a(&mut tx, &mut c, "192.0.2.1", 300, 0)
+    let first = outcome(&mut tx)
+    return same(&outcome(&mut tx), "none") && len(first) > 4
+}
+
+fn test_tx_tcp_only_and_norecurse() -> bool {
+    var c = no_cache()
+    var cfg = cfg2()
+    cfg.tcp_only = true
+    cfg.recurse = false
+    var tx = new_tx(&cfg, "a.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    match jet::decode(&tx.query) {
+        Ok(m) => { return tx.tcp && !m.header.rd }
+        Err(e) => { return false }
+    }
+}
+
+fn test_tx_response_kept() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "a.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    var m = reply_to(&tx, 0)
+    push(m.answers, a_rr("a.example", 1, "192.0.2.1"))
+    let w = wire(&m)
+    let r = jet::tx_reply(&mut tx, &mut c, &w, 1)
+    match jet::tx_take(&mut tx) {
+        Some(ans) => { return std::bytes_eq(&ans.response, &w) && ans.rcode == 0 }
+        None => { return false }
+    }
+}
+
+fn test_tx_empty_placeholder() -> bool {
+    var c = no_cache()
+    var tx = jet::transaction_empty()
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    return is_kind(a, "finished")
+}
+
+fn test_answer_text_and_addresses() -> bool {
+    var c = no_cache()
+    var tx = new_tx(&cfg2(), "www.example", 1)
+    let a = jet::tx_start(&mut tx, &mut c, 0)
+    var m = reply_to(&tx, 0)
+    push(m.answers, cname_rr("www.example", 600, "web.example"))
+    push(m.answers, a_rr("web.example", 100, "192.0.2.80"))
+    push(m.answers, a_rr("web.example", 100, "192.0.2.81"))
+    let w = wire(&m)
+    let r = jet::tx_reply(&mut tx, &mut c, &w, 1)
+    match jet::tx_take(&mut tx) {
+        Some(ans) => {
+            var t: bytes = seq_new()
+            jet::answer_text(&ans, &mut t)
+            var addrs: [bytes] = seq_new()
+            let n = jet::answer_addresses(&ans, &mut addrs)
+            return n == 2 && same(&t, ";; found: www.example. A, ttl 100\nwww.example.\t600\tIN\tCNAME\tweb.example.\nweb.example.\t100\tIN\tA\t192.0.2.80\nweb.example.\t100\tIN\tA\t192.0.2.81\n")
+        }
+        None => { return false }
+    }
+}
+
+fn test_status_texts() -> bool {
+    return status_is(Status::Refused, "refused") && status_is(Status::Failed, "system error") && jet::status_found(Status::Found) && !jet::status_found(Status::NoData)
+}
+
+// ---------------------------------------------------------------------------
+// The resolver on Basalt, against a DNS-over-TCP server in the same runtime
+// ---------------------------------------------------------------------------
+
+// A fake server. Mode 0 answers: a name whose first label starts with
+// "nx", or that lies under nxzone.test, does not exist; any other name has
+// one A record 192.0.2.N where N is the name's length. Mode 1 never
+// answers. Mode 2 closes every connection at once.
+struct Fake {
+    listener: i64,
+    port: i32,
+    mode: i32,
+    queries: i32,
+}
+
+fn fake_start(rt: &mut Runtime, mode: i32) -> Fake {
+    match basalt::listen_loopback(rt, 0, 128, 1) {
+        Ok(l) => { return Fake { listener: l, port: basalt::listener_port(rt, l), mode: mode, queries: 0 } }
+        Err(e) => { return Fake { listener: 0, port: 0, mode: mode, queries: 0 } }
+    }
+}
+
+fn fake_reply(f: &mut Fake, query: &bytes) -> bytes {
+    var out: bytes = seq_new()
+    match jet::decode(query) {
+        Ok(q) => {
+            f.queries = f.queries + 1
+            var m = jet::message_new()
+            m.header.id = q.header.id
+            m.header.qr = true
+            m.header.rd = q.header.rd
+            m.header.ra = true
+            let qq = &q.questions[0]
+            let name = std::clone_bytes(&qq.name)
+            push(m.questions, Question { name: std::clone_bytes(&name), qtype: qq.qtype, qclass: qq.qclass })
+            let nx_label = len(name) > 2 && name[1] == 'n' && name[2] == 'x'
+            if nx_label || jet::name_is_subdomain(&name, &nm("nxzone.test")) {
+                m.header.rcode = 3
+                push(m.authority, soa_rr("test", 60, 30))
+            } else if qq.qtype == 1 {
+                var d = hex("c00002")
+                push(d, (len(name) % 250) as u8)
+                push(m.answers, jet::record_new(&name, 1, 1, 120, &d))
+            } else {
+                push(m.authority, soa_rr("test", 60, 30))
+            }
+            match jet::encode(&m) {
+                Ok(w) => {
+                    push(out, ((len(w) >> 8) & 255) as u8)
+                    push(out, (len(w) & 255) as u8)
+                    std::append_bytes(&mut out, &w)
+                }
+                Err(e) => { }
+            }
+        }
+        Err(e) => { }
+    }
+    return out
+}
+
+// Handle an event of the fake server; false if it is not the server's.
+fn fake_event(f: &mut Fake, rt: &mut Runtime, ev: Event) -> bool {
+    match ev {
+        Accepted(l, s) => {
+            if l != f.listener {
+                return false
+            }
+            if f.mode == 2 {
+                let c = basalt::stream_abort(rt, s)
+            }
+            return true
+        }
+        Data(s, token) => {
+            if token != 1 {
+                return false
+            }
+            if f.mode != 0 {
+                var junk: bytes = seq_new()
+                let n = basalt::stream_take(rt, s, &mut junk)
+                return true
+            }
+            while basalt::stream_buffered(rt, s) >= 2 {
+                let size = basalt::stream_peek_byte(rt, s, 0) * 256 + basalt::stream_peek_byte(rt, s, 1)
+                if basalt::stream_buffered(rt, s) < size + 2 {
+                    return true
+                }
+                let d = basalt::stream_discard(rt, s, 2)
+                var q: bytes = seq_new()
+                let ok = basalt::stream_take_n(rt, s, size, &mut q)
+                let reply = fake_reply(f, &q)
+                let w = basalt::stream_write(rt, s, &reply)
+            }
+            return true
+        }
+        Eof(s, token) => {
+            if token != 1 {
+                return false
+            }
+            let c = basalt::stream_close(rt, s)
+            return true
+        }
+        Closed(s, token, reason) => { return token == 1 }
+        Drained(s, token) => { return token == 1 }
+        _ => { return false }
+    }
+}
+
+fn tcp_config(port: i32) -> Config {
+    var c = jet::default_config()
+    let ok = jet::config_add_server_str(&mut c, "127.0.0.1", port)
+    c.tcp_only = true
+    c.timeout_ms = 3000
+    c.attempts = 1
+    return c
+}
+
+fn answer_line(a: &Answer) -> bytes {
+    var out: bytes = seq_new()
+    std::append_str(&mut out, &jet::status_text(a.status))
+    push(out, ' ')
+    jet::name_text(&a.qname, &mut out)
+    for r in &a.records {
+        push(out, ' ')
+        jet::rdata_text(r.rtype, r.rclass, &r.rdata, &mut out)
+    }
+    if a.from_cache {
+        std::append_str(&mut out, " cached")
+    }
+    return out
+}
+
+// Run until `want` lookups have resolved; their lines, in id order of
+// completion, joined by newlines. Other events go to the fake server.
+fn run_lookups(res: &mut Resolver, rt: &mut Runtime, f: &mut Fake, want: i32) -> bytes {
+    var out: bytes = seq_new()
+    var got = 0
+    while got < want {
+        match jet::next(res, rt) {
+            Resolved(id) => {
+                match jet::take(res, id) {
+                    Some(a) => {
+                        std::append_bytes(&mut out, &answer_line(&a))
+                        push(out, '\n')
+                    }
+                    None => { std::append_str(&mut out, "none\n") }
+                }
+                got = got + 1
+            }
+            Other(ev) => {
+                let handled = fake_event(f, rt, ev)
+            }
+            Done => { return out }
+        }
+    }
+    return out
+}
+
+fn test_rt_tcp_lookup() -> bool {
+    match basalt::new_runtime() {
+        Ok(r) => {
+            var rt = r
+            var f = fake_start(&mut rt, 0)
+            var res = jet::new_resolver(tcp_config(f.port))
+            let id = jet::lookup_str(&mut res, &mut rt, "www.example", 1)
+            let out = run_lookups(&mut res, &mut rt, &mut f, 1)
+            let st = jet::resolver_stats(&res)
+            basalt::shutdown(&mut rt)
+            return jet::is_lookup_token(id) && same(&out, "found www.example. 192.0.2.13\n") && st.tcp_queries == 1 && st.udp_queries == 0 && jet::pending(&res) == 0
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_rt_many_concurrent() -> bool {
+    match basalt::new_runtime() {
+        Ok(r) => {
+            var rt = r
+            var f = fake_start(&mut rt, 0)
+            var res = jet::new_resolver(tcp_config(f.port))
+            var ids: [i64] = seq_new()
+            for i in 0..300 {
+                var name: bytes = seq_new()
+                std::append_str(&mut name, "host")
+                std::append_i64_decimal(&mut name, i as i64)
+                std::append_str(&mut name, ".example")
+                push(ids, jet::lookup(&mut res, &mut rt, &name, 1))
+            }
+            let in_flight = jet::pending(&res)
+            var ok = 0
+            var got = 0
+            while got < 300 {
+                match jet::next(&mut res, &mut rt) {
+                    Resolved(id) => {
+                        var index = -1
+                        for k in 0..len(ids) {
+                            if ids[k] == id {
+                                index = k
+                            }
+                        }
+                        match jet::take(&mut res, id) {
+                            Some(a) => {
+                                // host<i>.example: the length tells N.
+                                var want: bytes = seq_new()
+                                std::append_str(&mut want, "found host")
+                                std::append_i64_decimal(&mut want, index as i64)
+                                std::append_str(&mut want, ".example. 192.0.2.")
+                                std::append_i64_decimal(&mut want, len(a.qname) as i64)
+                                if std::bytes_eq(&answer_line(&a), &want) {
+                                    ok = ok + 1
+                                }
+                            }
+                            None => { }
+                        }
+                        got = got + 1
+                    }
+                    Other(ev) => {
+                        let h = fake_event(&mut f, &mut rt, ev)
+                    }
+                    Done => { break }
+                }
+            }
+            basalt::shutdown(&mut rt)
+            return in_flight == 300 && ok == 300 && f.queries == 300 && jet::pending(&res) == 0
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_rt_other_events_pass_through() -> bool {
+    match basalt::new_runtime() {
+        Ok(r) => {
+            var rt = r
+            var f = fake_start(&mut rt, 1)
+            var cfg = tcp_config(f.port)
+            cfg.timeout_ms = 300
+            var res = jet::new_resolver(cfg)
+            let id = jet::lookup_str(&mut res, &mut rt, "a.example", 1)
+            let mine = basalt::sleep(&mut rt, 20, 7)
+            var saw_timer = false
+            var resolved = false
+            var resolved_after_timer = false
+            while !resolved {
+                match jet::next(&mut res, &mut rt) {
+                    Resolved(x) => {
+                        resolved = true
+                        resolved_after_timer = saw_timer
+                    }
+                    Other(ev) => {
+                        match ev {
+                            Timer(t, token) => {
+                                if t == mine && token == 7 {
+                                    saw_timer = true
+                                }
+                            }
+                            _ => {
+                                let h = fake_event(&mut f, &mut rt, ev)
+                            }
+                        }
+                    }
+                    Done => { break }
+                }
+            }
+            var status_ok = false
+            match jet::take(&mut res, id) {
+                Some(a) => { status_ok = status_is(a.status, "timed out") }
+                None => { }
+            }
+            basalt::shutdown(&mut rt)
+            return saw_timer && resolved_after_timer && status_ok
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_rt_cancel() -> bool {
+    match basalt::new_runtime() {
+        Ok(r) => {
+            var rt = r
+            var f = fake_start(&mut rt, 1)
+            var res = jet::new_resolver(tcp_config(f.port))
+            let id = jet::lookup_str(&mut res, &mut rt, "a.example", 1)
+            let c1 = jet::cancel(&mut res, &mut rt, id)
+            let c2 = jet::cancel(&mut res, &mut rt, id)
+            var resolved = false
+            for i in 0..5 {
+                match jet::poll(&mut res, &mut rt, 20) {
+                    Resolved(x) => { resolved = true }
+                    Other(ev) => {
+                        let h = fake_event(&mut f, &mut rt, ev)
+                    }
+                    Done => { }
+                }
+            }
+            basalt::shutdown(&mut rt)
+            return c1 && !c2 && !resolved && jet::pending(&res) == 0
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_rt_cancel_all() -> bool {
+    match basalt::new_runtime() {
+        Ok(r) => {
+            var rt = r
+            var f = fake_start(&mut rt, 1)
+            var res = jet::new_resolver(tcp_config(f.port))
+            for i in 0..10 {
+                let id = jet::lookup_str(&mut res, &mut rt, "a.example", 1)
+            }
+            let before = jet::pending(&res)
+            jet::cancel_all(&mut res, &mut rt)
+            let listener_gone = basalt::listener_close(&mut rt, f.listener)
+            var done = false
+            for i in 0..20 {
+                match jet::poll(&mut res, &mut rt, 20) {
+                    Done => { done = true }
+                    Other(ev) => {
+                        let h = fake_event(&mut f, &mut rt, ev)
+                    }
+                    _ => { }
+                }
+            }
+            basalt::shutdown(&mut rt)
+            return before == 10 && jet::pending(&res) == 0 && done
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_rt_take_twice() -> bool {
+    match basalt::new_runtime() {
+        Ok(r) => {
+            var rt = r
+            var f = fake_start(&mut rt, 0)
+            var res = jet::new_resolver(tcp_config(f.port))
+            let id = jet::lookup_str(&mut res, &mut rt, "a.example", 1)
+            var first = false
+            var second = true
+            var early = true
+            match jet::take(&mut res, id) {
+                Some(a) => { }
+                None => { early = false }
+            }
+            var waiting = true
+            while waiting {
+                match jet::next(&mut res, &mut rt) {
+                    Resolved(x) => {
+                        match jet::take(&mut res, x) {
+                            Some(a) => { first = true }
+                            None => { }
+                        }
+                        match jet::take(&mut res, x) {
+                            Some(a) => { }
+                            None => { second = false }
+                        }
+                        waiting = false
+                    }
+                    Other(ev) => {
+                        let h = fake_event(&mut f, &mut rt, ev)
+                    }
+                    Done => { waiting = false }
+                }
+            }
+            basalt::shutdown(&mut rt)
+            return !early && first && !second
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_rt_cache_second_lookup() -> bool {
+    match basalt::new_runtime() {
+        Ok(r) => {
+            var rt = r
+            var f = fake_start(&mut rt, 0)
+            var res = jet::new_resolver(tcp_config(f.port))
+            let id = jet::lookup_str(&mut res, &mut rt, "www.example", 1)
+            let out1 = run_lookups(&mut res, &mut rt, &mut f, 1)
+            let id2 = jet::lookup_str(&mut res, &mut rt, "WWW.example", 1)
+            let out2 = run_lookups(&mut res, &mut rt, &mut f, 1)
+            let st = jet::resolver_stats(&res)
+            basalt::shutdown(&mut rt)
+            return same(&out2, "found WWW.example. 192.0.2.13 cached\n") && st.tcp_queries == 1 && st.cache_hits == 1 && f.queries == 1
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_rt_search_over_tcp() -> bool {
+    match basalt::new_runtime() {
+        Ok(r) => {
+            var rt = r
+            var f = fake_start(&mut rt, 0)
+            var cfg = tcp_config(f.port)
+            let x = jet::config_add_search(&mut cfg, &b("nxzone.test"))
+            let y = jet::config_add_search(&mut cfg, &b("ok.test"))
+            var res = jet::new_resolver(cfg)
+            let id = jet::lookup_str(&mut res, &mut rt, "host", 1)
+            let out = run_lookups(&mut res, &mut rt, &mut f, 1)
+            basalt::shutdown(&mut rt)
+            return same(&out, "found host.ok.test. 192.0.2.14\n") && f.queries == 2
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_rt_nxdomain() -> bool {
+    match basalt::new_runtime() {
+        Ok(r) => {
+            var rt = r
+            var f = fake_start(&mut rt, 0)
+            var res = jet::new_resolver(tcp_config(f.port))
+            let id = jet::lookup_str(&mut res, &mut rt, "nxhost.example", 1)
+            let out = run_lookups(&mut res, &mut rt, &mut f, 1)
+            basalt::shutdown(&mut rt)
+            return same(&out, "no such name nxhost.example.\n")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_rt_silent_server_times_out() -> bool {
+    match basalt::new_runtime() {
+        Ok(r) => {
+            var rt = r
+            var f = fake_start(&mut rt, 1)
+            var cfg = tcp_config(f.port)
+            cfg.timeout_ms = 200
+            cfg.attempts = 2
+            var res = jet::new_resolver(cfg)
+            let started = basalt::now()
+            let id = jet::lookup_str(&mut res, &mut rt, "a.example", 1)
+            let out = run_lookups(&mut res, &mut rt, &mut f, 1)
+            let took = basalt::now() - started
+            let st = jet::resolver_stats(&res)
+            basalt::shutdown(&mut rt)
+            return same(&out, "timed out a.example.\n") && took >= 390 && took < 2000 && st.timeouts == 2 && st.tcp_queries == 2
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_rt_server_closes() -> bool {
+    match basalt::new_runtime() {
+        Ok(r) => {
+            var rt = r
+            var f = fake_start(&mut rt, 2)
+            var res = jet::new_resolver(tcp_config(f.port))
+            let id = jet::lookup_str(&mut res, &mut rt, "a.example", 1)
+            let out = run_lookups(&mut res, &mut rt, &mut f, 1)
+            basalt::shutdown(&mut rt)
+            return same(&out, "servers unreachable a.example.\n")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn closed_port(rt: &mut Runtime) -> i32 {
+    match basalt::listen_loopback(rt, 0, 1, 99) {
+        Ok(l) => {
+            let p = basalt::listener_port(rt, l)
+            let c = basalt::listener_close(rt, l)
+            return p
+        }
+        Err(e) => { return 1 }
+    }
+}
+
+fn test_rt_tcp_refused() -> bool {
+    match basalt::new_runtime() {
+        Ok(r) => {
+            var rt = r
+            let port = closed_port(&mut rt)
+            var f = Fake { listener: 0, port: port, mode: 0, queries: 0 }
+            var res = jet::new_resolver(tcp_config(port))
+            let started = basalt::now()
+            let id = jet::lookup_str(&mut res, &mut rt, "a.example", 1)
+            let out = run_lookups(&mut res, &mut rt, &mut f, 1)
+            let took = basalt::now() - started
+            basalt::shutdown(&mut rt)
+            return same(&out, "servers unreachable a.example.\n") && took < 1000
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_rt_udp_refused() -> bool {
+    // Connected UDP sockets see the ICMP "port unreachable" as a refused
+    // receive, so a closed port fails at once instead of timing out.
+    match basalt::new_runtime() {
+        Ok(r) => {
+            var rt = r
+            let port = closed_port(&mut rt)
+            var f = Fake { listener: 0, port: port, mode: 0, queries: 0 }
+            var cfg = tcp_config(port)
+            cfg.tcp_only = false
+            var res = jet::new_resolver(cfg)
+            let started = basalt::now()
+            let id = jet::lookup_str(&mut res, &mut rt, "a.example", 1)
+            let out = run_lookups(&mut res, &mut rt, &mut f, 1)
+            let took = basalt::now() - started
+            let st = jet::resolver_stats(&res)
+            basalt::shutdown(&mut rt)
+            return same(&out, "servers unreachable a.example.\n") && took < 1000 && st.udp_queries == 1
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_rt_bad_name_resolves() -> bool {
+    match basalt::new_runtime() {
+        Ok(r) => {
+            var rt = r
+            var f = Fake { listener: 0, port: 53, mode: 0, queries: 0 }
+            var res = jet::new_resolver(tcp_config(53))
+            let id = jet::lookup_str(&mut res, &mut rt, "a..b", 1)
+            let out = run_lookups(&mut res, &mut rt, &mut f, 1)
+            basalt::shutdown(&mut rt)
+            return same(&out, "bad name .\n") || same(&out, "bad name ?\n")
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_rt_done_when_idle() -> bool {
+    match basalt::new_runtime() {
+        Ok(r) => {
+            var rt = r
+            var res = jet::new_resolver(tcp_config(53))
+            var done = false
+            match jet::next(&mut res, &mut rt) {
+                Done => { done = true }
+                _ => { }
+            }
+            basalt::shutdown(&mut rt)
+            return done
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_rt_token_range() -> bool {
+    return !jet::is_lookup_token(5) && !jet::is_lookup_token(-1) && jet::is_lookup_token(4503599627370496) && !jet::is_lookup_token(9007199254740992)
+}
+
+fn test_rt_take_unknown_id() -> bool {
+    var res = jet::new_resolver(tcp_config(53))
+    match jet::take(&mut res, 12345) {
+        Some(a) => { return false }
+        None => { return true }
+    }
+}
+
+fn test_rt_rotate() -> bool {
+    match basalt::new_runtime() {
+        Ok(r) => {
+            var rt = r
+            var f = fake_start(&mut rt, 0)
+            var cfg = tcp_config(f.port)
+            let x = jet::config_add_server_str(&mut cfg, "127.0.0.1", f.port)
+            cfg.rotate = true
+            var res = jet::new_resolver(cfg)
+            let a = jet::lookup_str(&mut res, &mut rt, "a.example", 1)
+            let c = jet::lookup_str(&mut res, &mut rt, "c.example", 1)
+            var servers: bytes = seq_new()
+            var got = 0
+            while got < 2 {
+                match jet::next(&mut res, &mut rt) {
+                    Resolved(id) => {
+                        match jet::take(&mut res, id) {
+                            Some(ans) => {
+                                if id == a {
+                                    std::append_str(&mut servers, "a")
+                                } else {
+                                    std::append_str(&mut servers, "c")
+                                }
+                                std::append_i64_decimal(&mut servers, ans.server as i64)
+                            }
+                            None => { }
+                        }
+                        got = got + 1
+                    }
+                    Other(ev) => {
+                        let h = fake_event(&mut f, &mut rt, ev)
+                    }
+                    Done => { break }
+                }
+            }
+            basalt::shutdown(&mut rt)
+            return same(&servers, "a0c1") || same(&servers, "c1a0")
+        }
+        Err(e) => { return false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fuzzing: nothing traps, and what decodes re-encodes to the same message
+// ---------------------------------------------------------------------------
+
+struct Rng {
+    s: i64,
+}
+
+fn rnext(r: &mut Rng) -> i32 {
+    r.s = r.s * 6364136223846793005 + 1442695040888963407
+    return ((r.s >> 33) & 2147483647) as i32
+}
+
+fn rbelow(r: &mut Rng, n: i32) -> i32 {
+    return rnext(r) % n
+}
+
+// decode -> encode -> decode gives the same text. Returns false only when
+// that property fails (a decode error is fine).
+fn roundtrip_holds(w: &bytes) -> bool {
+    match jet::decode(w) {
+        Ok(m) => {
+            var t1: bytes = seq_new()
+            jet::message_text(&m, &mut t1)
+            match jet::encode(&m) {
+                Ok(w2) => {
+                    match jet::decode(&w2) {
+                        Ok(m2) => {
+                            var t2: bytes = seq_new()
+                            jet::message_text(&m2, &mut t2)
+                            if !std::bytes_eq(&t1, &t2) {
+                                print(&to_hex(w))
+                                return false
+                            }
+                            return true
+                        }
+                        Err(e) => {
+                            print(&to_hex(w))
+                            return false
+                        }
+                    }
+                }
+                Err(e) => { return true }
+            }
+        }
+        Err(e) => { return true }
+    }
+}
+
+fn test_fuzz_random_bytes() -> bool {
+    var r = Rng { s: 12345 }
+    for i in 0..20000 {
+        var w: bytes = seq_new()
+        let n = rbelow(&mut r, 200)
+        for k in 0..n {
+            push(w, rbelow(&mut r, 256) as u8)
+        }
+        // Small counts make a decodable message more likely.
+        if n >= 12 {
+            w[4] = 0
+            w[6] = 0
+            w[8] = 0
+            w[10] = 0
+            w[5] = (rbelow(&mut r, 3)) as u8
+            w[7] = (rbelow(&mut r, 3)) as u8
+            w[11] = (rbelow(&mut r, 2)) as u8
+        }
+        if !roundtrip_holds(&w) {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_fuzz_mutations() -> bool {
+    var r = Rng { s: 777 }
+    let a = hex(&sample_hex())
+    let e = hex(&sample_edns_hex())
+    var decoded = 0
+    for i in 0..30000 {
+        var w: bytes = seq_new()
+        if i % 2 == 0 {
+            std::append_bytes(&mut w, &a)
+        } else {
+            std::append_bytes(&mut w, &e)
+        }
+        let flips = 1 + rbelow(&mut r, 3)
+        for k in 0..flips {
+            let at = rbelow(&mut r, len(w))
+            w[at] = rbelow(&mut r, 256) as u8
+        }
+        if rbelow(&mut r, 8) == 0 {
+            let cut = rbelow(&mut r, len(w))
+            var shorter: bytes = seq_new()
+            std::append_byte_slice(&mut shorter, w[0:cut])
+            w = shorter
+        }
+        if !roundtrip_holds(&w) {
+            return false
+        }
+        match jet::decode(&w) {
+            Ok(m) => { decoded = decoded + 1 }
+            Err(x) => { }
+        }
+    }
+    // Most single-byte changes still decode (TTLs, ids, addresses).
+    return decoded > 5000
+}
+
+fn test_fuzz_names() -> bool {
+    var r = Rng { s: 4242 }
+    let alphabet = b("ab.\\0129-_ \"")
+    for i in 0..20000 {
+        var t: bytes = seq_new()
+        let n = rbelow(&mut r, 40)
+        for k in 0..n {
+            push(t, alphabet[rbelow(&mut r, len(alphabet))])
+        }
+        match jet::name_parse(&t) {
+            Ok(w) => {
+                var text: bytes = seq_new()
+                jet::name_text(&w, &mut text)
+                match jet::name_parse(&text) {
+                    Ok(w2) => {
+                        if !std::bytes_eq(&w, &w2) {
+                            print(&t)
+                            return false
+                        }
+                    }
+                    Err(e) => {
+                        print(&t)
+                        return false
+                    }
+                }
+            }
+            Err(e) => { }
+        }
+    }
+    return true
+}
+
+fn test_fuzz_ip() -> bool {
+    var r = Rng { s: 99 }
+    let alphabet = b("0123456789abcdef:.")
+    var parsed = 0
+    for i in 0..30000 {
+        var t: bytes = seq_new()
+        let n = 1 + rbelow(&mut r, 20)
+        for k in 0..n {
+            push(t, alphabet[rbelow(&mut r, len(alphabet))])
+        }
+        match jet::ip_parse(&t) {
+            Some(a) => {
+                parsed = parsed + 1
+                var text: bytes = seq_new()
+                jet::ip_text(&a, &mut text)
+                match jet::ip_parse(&text) {
+                    Some(a2) => {
+                        if !std::bytes_eq(&a, &a2) {
+                            print(&t)
+                            return false
+                        }
+                    }
+                    None => {
+                        print(&t)
+                        return false
+                    }
+                }
+            }
+            None => { }
+        }
+    }
+    return parsed > 10
+}
+
+fn test_fuzz_config_texts() -> bool {
+    var r = Rng { s: 5 }
+    let words = b("nameserver search domain options ndots:3 timeout:x 10.0.0.1 ::1 a.b # ; \n \t rotate fe80::1%2 x..y ")
+    for i in 0..3000 {
+        var t: bytes = seq_new()
+        let n = rbelow(&mut r, 120)
+        for k in 0..n {
+            push(t, words[rbelow(&mut r, len(words))])
+        }
+        let c = jet::parse_resolv_conf(&t)
+        let h = jet::hosts_parse(&t)
+        if len(c.servers) < 1 || len(c.servers) > 3 {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_fuzz_tx_replies() -> bool {
+    var r = Rng { s: 31337 }
+    var c = jet::cache_new(16, 86400, 3600)
+    var finished = 0
+    for i in 0..3000 {
+        var tx = new_tx(&cfg_search(), "www", 1)
+        var act = jet::tx_start(&mut tx, &mut c, 0)
+        var steps = 0
+        while !kind_is(act, "finished") && steps < 40 {
+            var m = reply_to(&tx, rbelow(&mut r, 6))
+            m.header.tc = rbelow(&mut r, 10) == 0
+            if rbelow(&mut r, 3) == 0 {
+                push(m.answers, cname_rr("www.a.test", 60, "www.b.test"))
+            }
+            if rbelow(&mut r, 2) == 0 {
+                push(m.answers, a_rr("www.b.test", 60, "192.0.2.1"))
+            }
+            if rbelow(&mut r, 2) == 0 {
+                push(m.authority, soa_rr("test", 60, 30))
+            }
+            var w = wire(&m)
+            if rbelow(&mut r, 4) == 0 && len(w) > 0 {
+                let at = rbelow(&mut r, len(w))
+                w[at] = rbelow(&mut r, 256) as u8
+            }
+            let pick = rbelow(&mut r, 10)
+            if pick == 0 {
+                let dl = tx.deadline
+                act = jet::tx_timeout(&mut tx, &mut c, dl)
+            } else if pick == 1 {
+                act = jet::tx_failed(&mut tx, &mut c, 0)
+            } else {
+                act = jet::tx_reply(&mut tx, &mut c, &w, 0)
+            }
+            steps = steps + 1
+        }
+        if kind_is(act, "finished") {
+            finished = finished + 1
+        }
+    }
+    return finished > 2500
+}
+
+fn test_decode_pointer_into_own_name_rejected() -> bool {
+    // The answer owner `01 'x' c0 10` points at offset 16, inside the
+    // question's class field; the label read there (length 3) runs into
+    // the owner name itself.
+    let w = hex("0001 8000 0001 0001 0000 0000 00 0001 0003 01 78 c010 0001 0001 00000000 0004 c0000201")
+    return same(&decode_err(&w), "bad compression pointer")
+}
+
+// A message whose second answer's owner reaches the question name through
+// a chain of `k + 1` pointers.
+fn pointer_chain_message(k: i32) -> bytes {
+    var w = hex("0001 8000 0001 0002 0000 0000 0161 00 0001 0001 00 ff00 0001 00000000")
+    push(w, 0)
+    push(w, (2 * k) as u8)
+    for i in 0..k {
+        push(w, 192)
+        if i == 0 {
+            push(w, 12)
+        } else {
+            push(w, (30 + 2 * (i - 1)) as u8)
+        }
+    }
+    push(w, 192)
+    push(w, (30 + 2 * (k - 1)) as u8)
+    std::append_bytes(&mut w, &hex("0001 0001 00000000 0004 c0000201"))
+    return w
+}
+
+fn test_decode_pointer_hops_limit() -> bool {
+    let ok = pointer_chain_message(15)
+    let t = wire_text(&ok)
+    return std::bytes_find_str(&t, "a.\t0\tIN\tA\t192.0.2.1", 0) >= 0 && same(&decode_err(&pointer_chain_message(16)), "bad compression pointer")
+}
